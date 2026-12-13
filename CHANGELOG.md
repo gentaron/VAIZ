@@ -9,6 +9,40 @@
 
 ## [Unreleased]
 
+### Changed — セルフホストランナーへ移した
+
+- **`runs-on` を `${{ vars.VAIZ_RUNNER || 'self-hosted' }}` にした。** private
+  リポジトリの GitHub-hosted 無料枠は月 2,000 分で、使い切るとジョブが
+  起動すらしなくなる。ログは空のまま数秒で failure になり、原因は注記にしか
+  出ない（"The job was not started because recent account payments have failed
+  or your spending limit needs to be increased"）。2026-12-10 13:39 UTC 以降、
+  video-loop だけでなく CI も CodeQL も Dependency audit もこの状態だった。
+  セルフホストランナーの分数は課金対象外なので、枠切れの影響を受けない。
+  GitHub-hosted へ戻すときはリポジトリ変数 `VAIZ_RUNNER` に `ubuntu-latest`。
+
+- **ffmpeg / フォントのインストールを冪等にした。** box は実行ごとに
+  作り直されないので、揃っていれば何もしない。root でも sudo でもない構成を
+  考慮し、入れられないときは「box に一度流してください」と出して落ちる。
+  揃っていることの確認（`fc-list | grep Noto Sans CJK JP`）は毎回やる —
+  フォントが無いと ffmpeg は成功したまま豆腐だらけの動画を吐くので、
+  qa.mjs より 5 分早くここで止める。
+
+- **artifact のアップロードを `continue-on-error: true` にした。** ストレージは
+  課金対象なので、支払いが止まっている間はここだけが失敗しうる。動画は既に
+  Linear と Release に届いた後なので、保存の失敗でジョブ全体を失敗扱いに
+  しない（失敗扱いにすると Linear に誤った «生成失敗» の通知が飛ぶ）。
+
+- `actions/checkout` の `clean: true`（既定）が前回の `out/` を消している、
+  という依存をコメントに明記した。hosted では自明だったが、セルフホストでは
+  これが唯一の掃除機構で、外すと前回の `final.mp4` が QA を通ってしまう。
+
+### Added — セルフホストランナー
+
+- `scripts/setup-self-hosted-runner.sh` — box 側のセットアップ。依存パッケージ、
+  非 root ユーザー、`apt-get` 限定の NOPASSWD sudo、systemd 常駐まで。
+  ffmpeg から日本語フォントが見えるところまで確認して落ちる。
+- `VAIZ_RUNNER` リポジトリ変数。
+
 ### Changed — 動画生成の作り直し（企画・画・音・字幕・検査）
 
 「無料枠だけで現行の最高水準に並べる」という要求に対する一通りの作り直し。

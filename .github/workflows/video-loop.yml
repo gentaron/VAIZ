@@ -28,10 +28,28 @@ concurrency:
 
 jobs:
   video:
-    runs-on: ubuntu-latest
+    # セルフホストランナーで走らせる。
+    #
+    # GitHub-hosted の無料枠（private リポジトリで月 2,000 分）を使い切ると、
+    # ジョブは «起動すらしない» 状態になる。ログは空のまま 3 秒で failure に
+    # なり、注記にだけ "The job was not started because recent account payments
+    # have failed or your spending limit needs to be increased" と出る。
+    # 2026-12-10 13:39 UTC 以降、このリポジトリはその状態だった。
+    # セルフホストランナーの分数は課金対象外なので、枠切れの影響を受けない。
+    #
+    # ラベルは vars.VAIZ_RUNNER で差し替えられる。未設定なら self-hosted。
+    # GitHub-hosted に戻すときは、このファイルではなくリポジトリ変数に
+    # ubuntu-latest を入れる（Settings → Secrets and variables → Actions →
+    # Variables）。
+    runs-on: ${{ vars.VAIZ_RUNNER || 'self-hosted' }}
     timeout-minutes: 30
     steps:
       # ── Checkout ─────────────────────────────────────────
+      # clean: true（既定）が `git clean -ffdx` を走らせる。セルフホストでは
+      # ファイルシステムが実行ごとに作り直されないので、これが前回の out/ を
+      # 消す唯一の仕組みになっている。out/ は .gitignore 済みだが -x が
+      # 無視ファイルも消すので対象に入る。既定値に頼っているだけに見えて、
+      # ここは落とせない。
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -64,12 +82,35 @@ jobs:
 
       # ── ffmpeg + 日本語フォント ───────────────────────────
       # ffmpeg は ubuntu-24.04 のランナーイメージから外されているので
-      # 自前で入れる（ubuntu-22.04 時代はプリインストールだった）
+      # 自前で入れる（ubuntu-22.04 時代はプリインストールだった）。
+      #
+      # セルフホストの box では毎晩入れ直す意味がないので、揃っていれば
+      # 何もしない。sudo が無い構成（runner ユーザーに権限が無い、
+      # コンテナ内で既に root）もあるので、必要なときだけ使う。
       - name: Install ffmpeg and Japanese font
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-cjk
+
+          have_font() { fc-list 2>/dev/null | grep -qi "Noto Sans CJK JP"; }
+
+          if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null && have_font; then
+            echo "ffmpeg と日本語フォントは既に入っている。インストールを飛ばす。"
+          else
+            if [ "$(id -u)" = 0 ]; then
+              SUDO=""
+            elif command -v sudo >/dev/null; then
+              SUDO="sudo"
+            else
+              echo "::error::ffmpeg か fonts-noto-cjk が無く、root でも sudo でもないので入れられない。box に apt-get install -y ffmpeg fonts-noto-cjk fontconfig を一度流してください。" >&2
+              exit 1
+            fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq ffmpeg fonts-noto-cjk fontconfig
+          fi
+
+          # 揃っていることを «使う前に» 確かめる。フォントが無いと ffmpeg は
+          # 成功したまま豆腐だらけの動画を吐く（qa.mjs が後で捕まえるが、
+          # ここで落ちた方が 5 分早い）。
           command -v ffmpeg
           command -v ffprobe
           fc-list | grep -i "Noto Sans CJK JP"
@@ -133,8 +174,13 @@ jobs:
         run: bun run video:publish
 
       # ── Artifact (plan 自体が落ちても out/ を保存) ─────────
+      # continue-on-error: artifact のストレージは課金対象なので、支払いが
+      # 止まっている間はこのアップロードだけが失敗しうる。動画は既に
+      # Linear と Release に届いた後なので、保存に失敗しただけでジョブ全体を
+      # 失敗扱いにはしない（失敗すれば Linear に «生成失敗» の通知が飛ぶ）。
       - name: Upload out/ as artifact
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: video-out-${{ github.run_number }}

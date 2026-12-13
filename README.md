@@ -162,6 +162,7 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `VAIZ_CRF` | `20` | H.264 の品質。上げるとファイルが小さく・粗くなる |
 | `VAIZ_BGM` | (なし) | `off` で `assets/bgm/` を無視する |
 | `VAIZ_MORA_PER_SEC` | `6.85` | 発話速度。声や `TTS_RATE` を変えたら測り直す |
+| `VAIZ_RUNNER` | `self-hosted` | `runs-on` のラベル。GitHub-hosted に戻すなら `ubuntu-latest` |
 
 ### モデルの選び方
 
@@ -335,6 +336,51 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
   同じ Issue を cron が拾う。**待ち時間を縮めるためのものであって、経路の前提ではない。**
 - concurrency グループで多重起動を防止（`cancel-in-progress: false` — レンダリング中の実行は殺さない）
 - どのステップで失敗しても `out/` を artifact に保存
+
+### どこで走るか（セルフホストランナー）
+
+`runs-on` は `${{ vars.VAIZ_RUNNER || 'self-hosted' }}`。既定でセルフホスト、
+リポジトリ変数 `VAIZ_RUNNER` に `ubuntu-latest` を入れれば GitHub-hosted に戻る。
+
+**GitHub-hosted をやめた理由。** private リポジトリの無料枠は月 2,000 分で、
+使い切ると **ジョブが起動すらしなくなる**。ログは空のまま数秒で failure になり、
+原因は注記にしか出ない:
+
+> The job was not started because recent account payments have failed or your
+> spending limit needs to be increased.
+
+2026-12-10 13:39 UTC 以降、このリポジトリは video-loop だけでなく CI も CodeQL も
+この状態だった。**セルフホストランナーの分数は課金対象外**なので、枠切れの
+影響を受けない。
+
+box へのセットアップ:
+
+```bash
+# 1. 登録トークン（1 時間で失効）
+gh api -X POST repos/gentaron/VAIZ/actions/runners/registration-token --jq .token
+
+# 2. box 側で
+sudo bash scripts/setup-self-hosted-runner.sh --token <TOKEN>
+```
+
+スクリプトがやること:
+
+| | |
+|---|---|
+| 依存 | `ffmpeg` / `fonts-noto-cjk` / `fontconfig` / `python3` ほか |
+| ユーザー | 非 root の `github-runner`（`config.sh` は root を拒否する） |
+| sudo | `apt-get` だけ NOPASSWD。ワークフローの「無ければ入れる」分岐用 |
+| 常駐 | `svc.sh install` で systemd サービス化 |
+| 検証 | ffmpeg から Noto Sans CJK JP が見えるところまで確認して落ちる |
+
+セルフホストで気をつける点:
+
+- **`out/` は `actions/checkout` の `clean: true`（既定）が消している。**
+  ファイルシステムが実行ごとに作り直されないので、ここは既定値に頼っている
+  だけに見えて落とせない。前回の `final.mp4` が残ると QA を通ってしまう。
+- ディスクは `_work` と toolcache で増える。月 1 回ほど見て、必要なら消す。
+- artifact のアップロードはストレージが課金対象なので `continue-on-error: true`。
+  動画は既に Linear と Release に届いた後なので、保存失敗でジョブを殺さない。
 
 ### なぜ 13:00 UTC なのか（Todo は VAIZ 専用の待ち行列ではない）
 
