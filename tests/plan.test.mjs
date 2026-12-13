@@ -411,10 +411,20 @@ describe('isModelDead', () => {
     expect(isModelDead('Workers AI 400: bad request')).toBe(true);
   });
 
+  test('空応答も見切る（同じモデルを叩き直しても空のまま）', () => {
+    // 無料モデルは上限に達するとエラーではなく中身の無い choices を返す。
+    // 2026-12-10 の実行では 12 回の呼び出し予算のうち 5 回がこの投げ直しで
+    // 消えて、試せたモデルが 6 本で尽きた。
+    expect(isModelDead('Empty response from OpenRouter')).toBe(true);
+    expect(isModelDead('Empty response from Workers AI: {"result":{}}')).toBe(true);
+  });
+
   test('一時的な失敗は見切らない（再試行する）', () => {
     expect(isModelDead('OpenRouter 500: internal error')).toBe(false);
     expect(isModelDead('Workers AI 503: unavailable')).toBe(false);
     expect(isModelDead('fetch failed')).toBe(false);
+    // 中身はあるが JSON として壊れている場合は、温度を変えた再試行に意味がある。
+    expect(isModelDead('JSON Parse error: Expected \']\'')).toBe(false);
   });
 });
 

@@ -42,6 +42,15 @@ const MAX_DISCOVERED = 6; // 動的に拾う無料モデルの数
 // 機械が勝手に持ち出してよい棚ではない。
 const RESCUE_STATES = ['In Progress', 'In Review'];
 
+// 救済候補の走査上限。Linear の orderBy は常に降順なので、1 ページだけ引くと
+// 「最も新しい 50 件」しか見えない。届いた動画は Issue を In Review に残すので
+// この state は時間とともに積み上がり、本当に取り残された古いブリーフが
+// 窓の外に出てしまう。識別子だけを先に全ページ舐めて、古い順にコメントを
+// 確認する。
+const RESCUE_SCAN_PAGE = 100; // 1 ページあたりの候補数（Linear の上限は 250）
+const RESCUE_SCAN_MAX_PAGES = 20; // 最大 2,000 件まで遡る
+const RESCUE_COMMENT_BATCH = 25; // コメントをまとめて引く単位
+
 // publish.mjs が動画を届けたときに残す印。本文の頭で判定していた頃の
 // 文面も残っているので、旧いコメントも完了として認める。
 const DELIVERED_MARKER = '<!-- vaiz:video -->';
@@ -211,6 +220,98 @@ function pickRescueTarget(nodes) {
 }
 
 /**
+ * 動画が届いていないブリーフを、最も古いものから 1 件見つける。
+ *
+ * 2 段構えにしてある理由:
+ *   Linear の orderBy は createdAt / updatedAt のどちらかで、方向は常に降順。
+ *   「最も古い未配信」が欲しいのに、1 ページ引くと「最も新しい 50 件」しか
+ *   手に入らない。In Review には配信済みの Issue が残り続ける（それが完了の
+ *   印ではなく、コメントの marker が印なので）ため、この state は毎日 1 件ずつ
+ *   増える。数ヶ月も経つと、本当に取り残された古いブリーフは窓の外へ出る。
+ *
+ *   そこで (1) 軽いフィールドだけで全ページ舐めて候補を集め、古い順に並べ、
+ *   (2) 古い方から 25 件ずつコメントを引いて、marker の無い最初の 1 件を返す。
+ *   コメントまで全件分引くと重いので、見つかった時点で止める。
+ *
+ * @param {string} teamId
+ * @returns {Promise<ClaimableIssue | null>}
+ */
+async function findStalledBrief(teamId) {
+  /** @type {ClaimableIssue[]} */
+  const candidates = [];
+  /** @type {string | null} */
+  let cursor = null;
+
+  for (let page = 0; page < RESCUE_SCAN_MAX_PAGES; page++) {
+    /** @type {any} */
+    const data = await gql(
+      `query($teamId: ID!, $labelName: String!, $states: [String!]!, $first: Int!, $after: String) {
+        issues(
+          filter: {
+            team: { id: { eq: $teamId } }
+            state: { name: { in: $states } }
+            labels: { some: { name: { eq: $labelName } } }
+          }
+          first: $first
+          after: $after
+          orderBy: createdAt
+        ) {
+          nodes {
+            id identifier title description createdAt
+            state { id name }
+          }
+          pageInfo { hasNextPage endCursor }
+        }
+      }`,
+      {
+        teamId,
+        labelName: LABEL_NAME,
+        states: RESCUE_STATES,
+        first: RESCUE_SCAN_PAGE,
+        after: cursor,
+      },
+    );
+
+    // ブリーフでないものはここで落とす。コメントを引く前に減らしておく。
+    for (const node of data.issues.nodes) {
+      if (isVideoBrief(node.description)) candidates.push(node);
+    }
+
+    if (!data.issues.pageInfo.hasNextPage) break;
+    cursor = data.issues.pageInfo.endCursor;
+  }
+
+  if (candidates.length === 0) return null;
+  console.log(`Scanned ${candidates.length} brief(s) in ${RESCUE_STATES.join(' / ')}.`);
+
+  const ordered = oldestFirst(candidates);
+
+  for (let i = 0; i < ordered.length; i += RESCUE_COMMENT_BATCH) {
+    const batch = ordered.slice(i, i + RESCUE_COMMENT_BATCH);
+
+    /** @type {any} */
+    const data = await gql(
+      `query($ids: [ID!]!) {
+        issues(filter: { id: { in: $ids } }, first: ${RESCUE_COMMENT_BATCH}) {
+          nodes {
+            id identifier title description createdAt
+            state { id name }
+            comments(first: 50) { nodes { body } }
+          }
+        }
+      }`,
+      { ids: batch.map((i) => i.id) },
+    );
+
+    // id: { in: } は順序を保証しないので、古い順に並べ直してから判定する。
+    const target = pickRescueTarget(/** @type {ClaimableIssue[]} */ (data.issues.nodes));
+    if (target) return target;
+  }
+
+  return null;
+}
+
+/**
  * agent-ready な Issue を 1 件 claim して In Progress へ。
  * まず Todo の最古を見て、空なら「動画が届いていないブリーフ」を救済する。
  */
@@ -268,30 +369,7 @@ async function claimIssue() {
   if (!issue) {
     console.log(`No "${LABEL_NAME}" issues in Todo for team ${TEAM_KEY}. Looking for stalled briefs...`);
 
-    const stalledData = await gql(
-      `query($teamId: ID!, $labelName: String!, $states: [String!]!) {
-        issues(
-          filter: {
-            team: { id: { eq: $teamId } }
-            state: { name: { in: $states } }
-            labels: { some: { name: { eq: $labelName } } }
-          }
-          first: 50
-          orderBy: createdAt
-        ) {
-          nodes {
-            id identifier title description createdAt
-            state { id name }
-            comments(first: 50) { nodes { body } }
-          }
-        }
-      }`,
-      { teamId: team.id, labelName: LABEL_NAME, states: RESCUE_STATES },
-    );
-
-    issue = pickRescueTarget(
-      /** @type {ClaimableIssue[]} */ (stalledData.issues.nodes),
-    );
+    issue = await findStalledBrief(team.id);
     if (!issue) {
       console.log('No video brief is waiting for a video. Nothing to do.');
       return null;
@@ -667,7 +745,9 @@ async function callWorkersAI(model, brief, feedback) {
   const json = /** @type {CfTextResponse} */ (await res.json());
   const content = json.result?.response;
   if (!content) {
-    throw new Error(`Unexpected Workers AI response: ${JSON.stringify(json).substring(0, 300)}`);
+    throw new Error(
+      `Empty response from Workers AI: ${JSON.stringify(json).substring(0, 300)}`,
+    );
   }
   return extractJson(content);
 }
@@ -680,9 +760,17 @@ async function callWorkersAI(model, brief, feedback) {
  *
  * OpenRouter だけを見ていたせいで、Cloudflare 側の 404（存在しないモデル ID）
  * を «一時的な失敗» と誤認して投げ直していた。両方の接頭辞を見る。
+ *
+ * 空応答も見切りの対象にした。無料モデルは上限に達するとエラーではなく
+ * 中身の無い choices を返すことがあり、同じモデルを 2 度叩いても同じ結果になる。
+ * 2026-12-10 の実行では 12 回の呼び出し予算のうち 5 回が空応答の投げ直しに
+ * 消え、試せたモデルは 6 本で尽きた。1 回で見切れば同じ予算で倍の数を試せる。
  */
 function isModelDead(message) {
-  return /(OpenRouter|Workers AI) (400|401|402|403|404|429)/.test(message);
+  return (
+    /(OpenRouter|Workers AI) (400|401|402|403|404|429)/.test(message) ||
+    /Empty response from (OpenRouter|Workers AI)/.test(message)
+  );
 }
 
 /** 候補モデルを順に試して、Zod 検証を通るプランが出たら返す */
@@ -727,7 +815,7 @@ async function generatePlan(brief) {
         console.error(`  Failed: ${feedback}`);
 
         if (isModelDead(err.message)) {
-          console.log('  Model unavailable for this key — trying next candidate.');
+          console.log('  No usable output from this model — trying next candidate.');
           break;
         }
         if (attempt < MAX_ATTEMPTS) {
@@ -756,7 +844,7 @@ async function generatePlan(brief) {
           feedback = err.message.substring(0, 500);
           console.error(`  Failed: ${feedback}`);
           if (isModelDead(err.message)) {
-            console.log('  Model unavailable — trying next Workers AI candidate.');
+            console.log('  No usable output — trying next Workers AI candidate.');
             break;
           }
           if (attempt < MAX_ATTEMPTS) {
