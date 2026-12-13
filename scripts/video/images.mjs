@@ -1,66 +1,99 @@
 /**
  * VAIZ — Image Generator
  *
- * plan.json の各 scene.image_prompt を Cloudflare Workers AI
- * (@cf/black-forest-labs/flux-1-schnell) に投げて画像を生成する。
+ * plan.json の各 scene.image_prompt を Cloudflare Workers AI に投げて
+ * シーン画像を生成する。
  *
  * 使い方: bun run scripts/video/images.mjs
- * 環境変数: CF_ACCOUNT_ID, CF_API_TOKEN
+ * 環境変数:
+ *   CF_ACCOUNT_ID, CF_API_TOKEN      (必須)
+ *   CF_IMAGE_MODEL                   モデルを固定する（既定は階梯から自動選択）
+ *   VAIZ_TRY_NATIVE_VERTICAL=0       未検証の縦生成モデルを試さない
+ *   VAIZ_IMAGE_NEURONS               画像に使うニューロン上限（既定 8000）
  * 入力: out/plan.json
- * 出力: out/img/{0..N}.jpg  (flux は JPEG を返す。PNG が返れば .png)
+ * 出力: out/img/{0..N}.jpg, out/img/manifest.json
  *
- * NOTE: 縦型化 (1080x1920) は render.mjs 側で行う。ここでは元画像をそのまま保存する。
+ * ■ 以前との違い
+ *
+ * 1. 縦で直接生成できるモデルを先に試す（lib/cf-image.mjs の階梯）。
+ *    成功すれば render.mjs は «ぼかし背景に正方形を貼る» 必要がなくなり、
+ *    画面全部が絵になる。失敗しても flux-1-schnell に下がるだけ。
+ * 2. 7 枚の画を 1 本の映画に見せる（lib/style.mjs）。
+ *    全シーンに同じスタイルバイブルを足し、シードを揃える。
+ * 3. steps を 4 から 8（schnell の上限）に上げた。
+ *    1 枚 96 ニューロン、7 枚で 672。無料枠 10,000 に対して余裕がある。
+ * 4. manifest.json を出す。render.mjs が «この画は縦か正方形か» を
+ *    推測ではなく事実として読めるようにするため。
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  decodeImageJson,
+  extensionFor,
+  IMAGE_MODELS,
+  isRetryable,
+  modelLadder,
+  shouldFallBack,
+} from './lib/cf-image.mjs';
+import { buildPrompt, pickStyle } from './lib/style.mjs';
+
 /**
  * HTTP ステータスを載せて投げ直すためのエラー。
- * 素の Error に status は無いので、明示的に交差型で表す。
  * @typedef {Error & { status?: number }} HttpError
  */
 
-/**
- * Cloudflare Workers AI (flux-1-schnell) の画像生成応答。
- * 実際にはこれ以外のフィールドも返るが、依存しているのは image だけ。
- * @typedef {{ result?: { image?: string } }} CfImageResponse
- */
+/** @typedef {import('./lib/cf-image.mjs').ImageModel} ImageModel */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.join(__dirname, '..', '..');
 const OUT_DIR = path.join(ROOT_DIR, 'out');
 const IMG_DIR = path.join(OUT_DIR, 'img');
-const MODEL = '@cf/black-forest-labs/flux-1-schnell';
-const MAX_ATTEMPTS = 5;
+const MANIFEST = path.join(IMG_DIR, 'manifest.json');
+
+const MAX_ATTEMPTS = 4;
 const MAX_BACKOFF_MS = 30_000;
-const MAX_PROMPT_CHARS = 2048; // flux-1-schnell の入力上限
 
 // ═══════════════════════════════════════════════════════════════
-// Cloudflare Workers AI — Flux 1 Schnell
+// Cloudflare Workers AI
 // ═══════════════════════════════════════════════════════════════
-async function generateImage(prompt) {
+/**
+ * 1 枚生成する。モデルの `kind` に応じて JSON か multipart で投げる。
+ *
+ * @param {ImageModel} model
+ * @param {{ prompt: string, negative: string, seed: number }} args
+ * @returns {Promise<Buffer>}
+ */
+async function generateImage(model, args) {
   const accountId = process.env.CF_ACCOUNT_ID;
   const token = process.env.CF_API_TOKEN;
   if (!accountId) throw new Error('CF_ACCOUNT_ID is not set');
   if (!token) throw new Error('CF_API_TOKEN is not set');
 
-  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${MODEL}`;
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model.id}`;
+  const fields = model.build(args);
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    // flux-1-schnell が受け付けるのは prompt と steps だけ。
-    // 余計なフィールド (num_steps 等) を送るとスキーマ検証で弾かれる。
-    body: JSON.stringify({
-      prompt: prompt.substring(0, MAX_PROMPT_CHARS),
-      steps: 4,
-    }),
-  });
+  /** @type {RequestInit} */
+  let init;
+  if (model.kind === 'multipart') {
+    // multipart のときは Content-Type を自分で付けない。
+    // boundary を fetch に決めさせる必要がある。
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) {
+      if (v !== undefined && v !== null) form.append(k, String(v));
+    }
+    init = { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form };
+  } else {
+    init = {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(fields),
+    };
+  }
+
+  const res = await fetch(url, init);
 
   if (!res.ok) {
     const body = await res.text();
@@ -70,30 +103,14 @@ async function generateImage(prompt) {
     throw err;
   }
 
-  // 通常は JSON ({ result: { image: "<base64 JPEG>" } })。
-  // 将来バイナリを直接返すようになっても壊れないよう両対応にしておく。
+  // 生のバイナリで返るモデルもある
   const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('image')) {
-    return Buffer.from(await res.arrayBuffer());
-  }
+  if (contentType.includes('image')) return Buffer.from(await res.arrayBuffer());
 
-  const json = /** @type {CfImageResponse} */ (await res.json());
-  if (json.result?.image) return Buffer.from(json.result.image, 'base64');
-
-  throw new Error(
-    `Unexpected response from CF Workers AI: ${JSON.stringify(json).substring(0, 300)}`,
-  );
+  return decodeImageJson(/** @type {{ image?: string }} */ (await res.json()));
 }
 
-/** マジックバイトから拡張子を決める (flux は JPEG を返す) */
-function extensionFor(buf) {
-  if (buf[0] === 0xff && buf[1] === 0xd8) return 'jpg';
-  if (buf[0] === 0x89 && buf[1] === 0x50) return 'png';
-  if (buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
-  return 'jpg';
-}
-
-/** すでに生成済みのシーンがあれば読み飛ばす (途中失敗からの再開用) */
+/** すでに生成済みのシーンがあれば読み飛ばす（途中失敗からの再開用） */
 async function existingImage(i) {
   for (const ext of ['jpg', 'png', 'webp']) {
     const p = path.join(IMG_DIR, `${i}.${ext}`);
@@ -107,68 +124,103 @@ async function existingImage(i) {
   return null;
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 階梯を下りながら全シーンを生成する
+// ═══════════════════════════════════════════════════════════════
 /**
- * 再試行してよい失敗か。429 (レート制限) と 5xx (サーバー側) は再試行し、
- * status を持たない fetch レベルのネットワークエラーも再試行する。
- * 4xx はリクエストが直らないので再試行しない（無料枠を溶かさないため）。
- *
- * throw されうる値は 2 種類ある: status を載せた HttpError (HTTP 失敗) と、
- * status を持たない素の Error (fetch レベルのネットワーク断)。
- * どちらも受けられるよう union で取る。
- *
- * @param {HttpError | { status?: number }} err
- * @returns {boolean}
+ * @param {{ scenes: Array<{ image_prompt: string }>, style: ReturnType<typeof pickStyle>, ladder: ImageModel[] }} input
  */
-function isRetryable(err) {
-  if (err.status === 429) return true;
-  if (err.status >= 500) return true;
-  // fetch レベルのネットワークエラー (status なし)
-  return err.status === undefined;
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 指数バックオフ付き直列実行
-// ═══════════════════════════════════════════════════════════════
-async function generateAll(scenes) {
+async function generateAll({ scenes, style, ladder }) {
   await fs.mkdir(IMG_DIR, { recursive: true });
-  const results = [];
+
+  /** 階梯の現在位置。400/404 を食らったら進める（この実行中は戻らない） */
+  let tier = 0;
+  let neurons = 0;
+  /** @type {Array<{ index: number, file: string, model: string, vertical: boolean, width: number, height: number }>} */
+  const produced = [];
 
   for (let i = 0; i < scenes.length; i++) {
     const cached = await existingImage(i);
     if (cached) {
-      console.log(`  [${i}] Already exists, skipping (${path.basename(cached)})`);
-      results.push(cached);
+      console.log(`  [${i}] already exists — skipping (${path.basename(cached)})`);
+      produced.push({
+        index: i,
+        file: path.basename(cached),
+        model: ladder[tier].id,
+        vertical: ladder[tier].vertical,
+        width: ladder[tier].width,
+        height: ladder[tier].height,
+      });
       continue;
     }
 
     let delay = 2000;
     let saved = null;
 
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS && !saved; attempt++) {
-      try {
-        console.log(`  [${i}] Generating (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-        const buf = await generateImage(scenes[i].image_prompt);
-        if (buf.length === 0) throw new Error('Empty image payload');
+    while (!saved) {
+      const model = ladder[tier];
+      const prompt = buildPrompt(scenes[i].image_prompt, style.positive, model.maxPromptChars);
+      const args = {
+        prompt,
+        negative: model.supportsNegative ? style.negative : '',
+        // シードを «全シーン同じ» にするのが継続性の要。
+        // 1 枚ごとに変えると画の癖が揃わない。
+        seed: model.supportsSeed ? style.seed : 0,
+      };
 
-        const outPath = path.join(IMG_DIR, `${i}.${extensionFor(buf)}`);
-        await fs.writeFile(outPath, buf);
-        saved = outPath;
-        console.log(`  [${i}] Saved ${path.basename(outPath)} (${(buf.length / 1024).toFixed(0)} KB)`);
-      } catch (err) {
-        if (!isRetryable(err) || attempt === MAX_ATTEMPTS) {
-          console.error(`  [${i}] Failed: ${err.message}`);
-          throw err;
+      let attempt = 0;
+      for (attempt = 1; attempt <= MAX_ATTEMPTS && !saved; attempt++) {
+        try {
+          console.log(`  [${i}] ${model.label} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
+          const buf = await generateImage(model, args);
+          if (buf.length === 0) throw new Error('empty image payload');
+
+          const outPath = path.join(IMG_DIR, `${i}.${extensionFor(buf)}`);
+          await fs.writeFile(outPath, buf);
+          saved = outPath;
+          neurons += model.neurons;
+          console.log(
+            `  [${i}] saved ${path.basename(outPath)} ` +
+              `(${(buf.length / 1024).toFixed(0)} KB, ~${model.neurons} neurons)`,
+          );
+        } catch (err) {
+          // リクエストが直らない失敗 → 階梯を下る（再試行しない）
+          if (shouldFallBack(err.status) && tier < ladder.length - 1) {
+            console.warn(
+              `  [${i}] ${model.id} rejected the request (HTTP ${err.status}) — ` +
+                `falling back to ${ladder[tier + 1].id}.`,
+            );
+            if (!model.verified) {
+              console.warn(
+                '        (expected while Cloudflare has not documented this model\'s ' +
+                  'multipart fields; the pipeline is not broken)',
+              );
+            }
+            tier += 1;
+            break;
+          }
+          if (!isRetryable(err) || attempt === MAX_ATTEMPTS) {
+            console.error(`  [${i}] failed: ${err.message}`);
+            throw err;
+          }
+          console.warn(`  [${i}] ${err.message} — retrying in ${delay}ms`);
+          await new Promise((r) => setTimeout(r, delay));
+          delay = Math.min(delay * 2, MAX_BACKOFF_MS);
         }
-        console.warn(`  [${i}] ${err.message} — retrying in ${delay}ms`);
-        await new Promise((r) => setTimeout(r, delay));
-        delay = Math.min(delay * 2, MAX_BACKOFF_MS);
       }
     }
 
-    results.push(saved);
+    produced.push({
+      index: i,
+      file: path.basename(saved),
+      model: ladder[tier].id,
+      vertical: ladder[tier].vertical,
+      width: ladder[tier].width,
+      height: ladder[tier].height,
+    });
   }
 
-  return results;
+  return { produced, neurons, model: ladder[tier] };
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -178,19 +230,45 @@ async function main() {
   console.log('=== VAIZ Image Generator ===');
 
   const plan = JSON.parse(await fs.readFile(path.join(OUT_DIR, 'plan.json'), 'utf-8'));
+  if (!plan.scenes || plan.scenes.length === 0) throw new Error('plan.json has no scenes');
 
-  if (!plan.scenes || plan.scenes.length === 0) {
-    throw new Error('plan.json has no scenes');
-  }
+  const style = pickStyle(plan);
+  const ladder = modelLadder({ scenes: plan.scenes.length });
 
-  console.log(`Generating ${plan.scenes.length} images with ${MODEL}...`);
-  const paths = await generateAll(plan.scenes);
-  console.log(`Done. ${paths.length} images in out/img/`);
+  console.log(`Scenes      : ${plan.scenes.length}`);
+  console.log(`Style       : ${style.name} (seed ${style.seed})`);
+  console.log(`Model ladder: ${ladder.map((m) => m.id.split('/').pop()).join(' → ')}`);
+
+  const { produced, neurons, model } = await generateAll({ scenes: plan.scenes, style, ladder });
+
+  // render.mjs への契約。«縦で来たか» を推測させないために残す。
+  const allVertical = produced.every((p) => p.vertical);
+  await fs.writeFile(
+    MANIFEST,
+    `${JSON.stringify(
+      {
+        model: model.id,
+        style: style.name,
+        seed: style.seed,
+        vertical: allVertical,
+        width: model.width,
+        height: model.height,
+        neurons,
+        images: produced,
+        generatedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  console.log(
+    `Done. ${produced.length} images in out/img/ ` +
+      `(${allVertical ? 'native vertical' : `${model.width}x${model.height}`}, ` +
+      `~${neurons} neurons used)`,
+  );
 }
 
-// エントリポイントとして実行されたときだけパイプラインを走らせる。
-// import しただけで Cloudflare を叩き始めないようにするため
-// (plan.mjs が既に採っている形に揃えてある)。
 if (import.meta.main) {
   main().catch((err) => {
     console.error('Fatal:', err);
@@ -198,4 +276,4 @@ if (import.meta.main) {
   });
 }
 
-export { extensionFor, isRetryable };
+export { existingImage, generateAll, IMAGE_MODELS };

@@ -1,14 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 
 import {
+  CF_TEXT_MODELS,
+  PLAN_JSON_SCHEMA,
+  PlanSchema,
   buildUserPrompt,
   extractJson,
   hasVideoDelivered,
   isModelDead,
+  isUsableFreeTextModel,
   isVideoBrief,
   oldestFirst,
   pickRescueTarget,
-  PlanSchema,
+  responseFormatFor,
+  structuredOutputRank,
 } from '../scripts/video/plan.mjs';
 import { DELIVERED_MARKER } from '../scripts/video/publish.mjs';
 
@@ -273,5 +278,169 @@ describe('pickRescueTarget', () => {
 
   test('候補が無ければ null（呼び出し側が「何もしない」を選べるように）', () => {
     expect(pickRescueTarget([])).toBeNull();
+  });
+});
+
+describe('isUsableFreeTextModel', () => {
+  const model = (over = {}) => ({
+    id: 'x/y:free',
+    pricing: { prompt: '0', completion: '0' },
+    architecture: { modality: 'text->text', output_modalities: ['text'] },
+    ...over,
+  });
+
+  test('無料のテキスト生成モデルは通る', () => {
+    expect(isUsableFreeTextModel(model())).toBe(true);
+  });
+
+  test('有料は落とす（無料枠のみという制約）', () => {
+    expect(isUsableFreeTextModel(model({ pricing: { prompt: '0.0000012', completion: '0' } }))).toBe(false);
+    expect(isUsableFreeTextModel(model({ pricing: { prompt: '0', completion: '0.000005' } }))).toBe(false);
+  });
+
+  test('価格が欠けていたら無料とみなさない', () => {
+    expect(isUsableFreeTextModel(model({ pricing: {} }))).toBe(false);
+    expect(isUsableFreeTextModel(model({ pricing: undefined }))).toBe(false);
+  });
+
+  test('音楽生成モデルを落とす（lyria が第一候補になっていた不具合）', () => {
+    // google/lyria-3-pro-preview は output_modalities が ['text','audio'] で
+    // context_length が最大。旧フィルタと旧ソートの両方をすり抜けて、
+    // «JSON を書けない相手» が毎回最初に呼ばれていた。
+    const lyria = model({
+      id: 'google/lyria-3-pro-preview',
+      architecture: { modality: 'text->text+audio', output_modalities: ['text', 'audio'] },
+      context_length: 1048576,
+    });
+    expect(isUsableFreeTextModel(lyria)).toBe(false);
+  });
+
+  test('画像生成モデルも落とす', () => {
+    const img = model({
+      architecture: { modality: 'text->image', output_modalities: ['image'] },
+    });
+    expect(isUsableFreeTextModel(img)).toBe(false);
+  });
+
+  test('テキストを入力に取れないものは落とす', () => {
+    expect(
+      isUsableFreeTextModel(model({ architecture: { modality: 'image->image' } })),
+    ).toBe(false);
+  });
+
+  test('output_modalities が無いモデルは modality で判断する', () => {
+    expect(
+      isUsableFreeTextModel(model({ architecture: { modality: 'text->text' } })),
+    ).toBe(true);
+  });
+});
+
+describe('structuredOutputRank', () => {
+  test('JSON Schema を強制できるモデルが最優先', () => {
+    expect(structuredOutputRank({ id: 'a', supported_parameters: ['structured_outputs'] })).toBe(2);
+  });
+
+  test('JSON モードだけなら次点', () => {
+    expect(structuredOutputRank({ id: 'a', supported_parameters: ['response_format'] })).toBe(1);
+  });
+
+  test('どちらも無ければ最後', () => {
+    expect(structuredOutputRank({ id: 'a', supported_parameters: ['temperature'] })).toBe(0);
+    expect(structuredOutputRank({ id: 'a' })).toBe(0);
+  });
+});
+
+describe('responseFormatFor', () => {
+  test('rank 2 は strict な JSON Schema を渡す', () => {
+    const rf = responseFormatFor(2);
+    expect(rf.type).toBe('json_schema');
+    expect(rf.json_schema.strict).toBe(true);
+    expect(rf.json_schema.schema).toBe(PLAN_JSON_SCHEMA);
+  });
+
+  test('rank 1 は JSON モード', () => {
+    expect(responseFormatFor(1)).toEqual({ type: 'json_object' });
+  });
+
+  test('rank 0 は何も渡さない（未対応モデルに渡すと 400 になる）', () => {
+    expect(responseFormatFor(0)).toBeUndefined();
+  });
+});
+
+describe('PLAN_JSON_SCHEMA', () => {
+  test('Zod スキーマと同じ形を要求する（二重管理のずれ検出）', () => {
+    expect(PLAN_JSON_SCHEMA.required).toEqual(['title', 'hook', 'scenes', 'hashtags']);
+    expect(PLAN_JSON_SCHEMA.properties.scenes.minItems).toBe(6);
+    expect(PLAN_JSON_SCHEMA.properties.scenes.maxItems).toBe(8);
+    expect(PLAN_JSON_SCHEMA.properties.hashtags.minItems).toBe(3);
+    expect(PLAN_JSON_SCHEMA.properties.hashtags.maxItems).toBe(10);
+  });
+
+  test('strict モードの必須条件を満たす', () => {
+    // additionalProperties: false と required が無いと OpenRouter が弾く
+    expect(PLAN_JSON_SCHEMA.additionalProperties).toBe(false);
+    const scene = PLAN_JSON_SCHEMA.properties.scenes.items;
+    expect(scene.additionalProperties).toBe(false);
+    expect(scene.required).toEqual(['narration', 'image_prompt', 'seconds']);
+  });
+
+  test('この形の JSON が Zod 検証を通る', () => {
+    const plan = {
+      title: 'テスト',
+      hook: 'ひとこと',
+      scenes: Array.from({ length: 6 }, () => ({
+        narration: 'これはナレーションです。',
+        image_prompt: 'a quiet room with one chair',
+        seconds: 8,
+      })),
+      hashtags: ['a', 'b', 'c'],
+    };
+    expect(() => PlanSchema.parse(plan)).not.toThrow();
+  });
+});
+
+describe('isModelDead', () => {
+  test('OpenRouter の恒久的な失敗を見切る', () => {
+    expect(isModelDead('OpenRouter 404: no endpoints')).toBe(true);
+    expect(isModelDead('OpenRouter 429: rate limited')).toBe(true);
+  });
+
+  test('Workers AI の恒久的な失敗も見切る', () => {
+    // 存在しないモデル ID を «一時的な失敗» と誤認して投げ直していた。
+    expect(isModelDead('Workers AI 404: model not found')).toBe(true);
+    expect(isModelDead('Workers AI 400: bad request')).toBe(true);
+  });
+
+  test('一時的な失敗は見切らない（再試行する）', () => {
+    expect(isModelDead('OpenRouter 500: internal error')).toBe(false);
+    expect(isModelDead('Workers AI 503: unavailable')).toBe(false);
+    expect(isModelDead('fetch failed')).toBe(false);
+  });
+});
+
+describe('CF_TEXT_MODELS', () => {
+  test('すべて @cf/ 名前空間の完全な ID', () => {
+    // '@cf/meta/llama-3.1-8b-instruct-fast' のような «存在しない ID» を
+    // 1 本だけ持っていたせいで、最後の砦が常に 404 だった。
+    for (const id of CF_TEXT_MODELS) {
+      expect(id.startsWith('@cf/')).toBe(true);
+      expect(id.split('/')).toHaveLength(3);
+    }
+  });
+
+  test('1 本ではなく階梯になっている', () => {
+    expect(CF_TEXT_MODELS.length).toBeGreaterThan(1);
+  });
+});
+
+describe('buildUserPrompt', () => {
+  test('ブリーフをそのまま渡す', () => {
+    expect(buildUserPrompt('これはブリーフです', null)).toContain('これはブリーフです');
+  });
+
+  test('失敗理由があれば «直して出し直せ» を足す', () => {
+    const p = buildUserPrompt('brief', 'scenes: Array must contain at least 6 element(s)');
+    expect(p).toContain('at least 6 element(s)');
+    expect(p).toContain('Fix it');
   });
 });

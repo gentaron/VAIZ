@@ -243,6 +243,19 @@ async function reportToLinear(issueId, comment) {
 // ═══════════════════════════════════════════════════════════════
 // Main
 // ═══════════════════════════════════════════════════════════════
+/**
+ * 任意の JSON を読む。無ければ null。
+ * qa.json も manifest.json も «あれば使う» 付加情報なので、
+ * 読めないことを理由に公開を止めない。
+ */
+async function readJsonIfExists(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   console.log('=== VAIZ Publisher ===');
 
@@ -290,6 +303,20 @@ async function main() {
   }
 
   const sizeMb = ((await fs.stat(finalPath)).size / 1024 / 1024).toFixed(1);
+
+  // 品質ゲート (qa.mjs) と画像生成 (images.mjs) が残した記録を拾う。
+  // 無くても公開はできるので、読めなければ黙って省く。
+  const qa = await readJsonIfExists(path.join(OUT_DIR, 'qa.json'));
+  const manifest = await readJsonIfExists(path.join(OUT_DIR, 'img', 'manifest.json'));
+  const specLine = [
+    qa?.measurements && `${qa.measurements.width}x${qa.measurements.height}`,
+    qa?.measurements?.duration && `${qa.measurements.duration.toFixed(1)}s`,
+    qa?.measurements?.lufs != null && `${qa.measurements.lufs.toFixed(1)} LUFS`,
+    `${sizeMb}MB`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   const comment = [
     // plan.mjs はこの印を「動画は届いた」の唯一の根拠にする。
     // state は上流のワークフローにも Linear の GitHub 連携にも書き換えられるが、
@@ -299,7 +326,15 @@ async function main() {
     '',
     `**${plan.title}**`,
     `フック: ${plan.hook}`,
-    `シーン数: ${plan.scenes.length} / ファイルサイズ: ${sizeMb}MB`,
+    `シーン数: ${plan.scenes.length} / ${specLine}`,
+    manifest ? `画: ${manifest.model.split('/').pop()} · ${manifest.style}` : null,
+    qa
+      ? `品質ゲート: ${qa.pass ? '合格' : '不合格'}` +
+        (qa.warnings > 0 ? `（警告 ${qa.warnings} 件）` : '')
+      : null,
+    ...(qa?.warnings > 0
+      ? qa.findings.filter((f) => f.level === 'warn').map((f) => `  - ${f.check}: ${f.detail}`)
+      : []),
     '',
     // Linear 上の実体。ここからならアクセス権に関係なく再生できる
     linearAssetUrl
@@ -312,7 +347,9 @@ async function main() {
     `ハッシュタグ: ${plan.hashtags?.join(' ') || '—'}`,
     '',
     '_draft release なので、リンクを開くにはリポジトリへのアクセス権が必要です。_',
-  ].join('\n');
+  ]
+    .filter((line) => line !== null)
+    .join('\n');
 
   await reportToLinear(issueId, comment);
 

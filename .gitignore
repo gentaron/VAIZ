@@ -4,4 +4,8 @@ out/
 *.wav
 !scripts/video/tts_helper.py
 
+# BGM は «置けば効く» 仕組みなので、置いたものはリポジトリに入る必要がある
+# （CI のランナーはチェックアウトしたものしか見ない）。
+!assets/bgm/**
+
 __pycache__/

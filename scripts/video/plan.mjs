@@ -22,6 +22,8 @@
  */
 
 import { z } from 'zod';
+
+import { moraBudget } from './lib/text.mjs';
 import fs from 'node:fs/promises';
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
@@ -58,8 +60,26 @@ const MANUAL_MODELS = (process.env.OPENROUTER_MODELS || '')
   .filter(Boolean);
 
 // Cloudflare Workers AI のテキストモデル（最後の砦）。
-// 画像生成と同じ 1 日 10,000 neurons を食い合うので、小さいモデルを使う。
-const CF_TEXT_MODEL = process.env.CF_TEXT_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast';
+// 画像生成と同じ 1 日 10,000 neurons を食い合うので、小さい順に試す。
+//
+// 以前はここが '@cf/meta/llama-3.1-8b-instruct-fast' 1 本だった。
+// これは «存在しない ID» で（本物は -fp8-fast / -fp8）、最後の砦は常に 404
+// を返していた。しかも isModelDead が OpenRouter のエラーしか見ていなかったので、
+// 404 と分かった後も 2 回投げ直してから落ちていた。
+//
+// 同じ事故を繰り返さないよう、ここも階梯にして «1 つ死んでも次へ» にする。
+// 並び順は 100 万トークンあたりのニューロン（安い順）。
+const CF_TEXT_MODELS = (process.env.CF_TEXT_MODEL || '')
+  .split(',')
+  .map((m) => m.trim())
+  .filter(Boolean);
+if (CF_TEXT_MODELS.length === 0) {
+  CF_TEXT_MODELS.push(
+    '@cf/ibm-granite/granite-4.0-h-micro', // 1,542 / 10,158 neurons per M
+    '@cf/meta/llama-3.1-8b-instruct-fp8', // 定番。JSON の素直さがほどよい
+    '@cf/qwen/qwen3-30b-a3b-fp8', // 小さいのが JSON を守れなかったとき
+  );
+}
 
 // ═══════════════════════════════════════════════════════════════
 // Zod Schema — 動画プラン構造
@@ -338,6 +358,7 @@ async function releaseIssue(issue, reason) {
  *   id: string,
  *   pricing?: { prompt?: string, completion?: string },
  *   architecture?: { modality?: string, output_modalities?: string[] },
+ *   supported_parameters?: string[],
  *   context_length?: number
  * }} OpenRouterModel
  */
@@ -347,6 +368,7 @@ async function releaseIssue(issue, reason) {
  * `error` フィールドで返ってくることがあるので、それも型に含める。
  * @typedef {{
  *   choices?: Array<{ message?: { content?: string } }>,
+ *   usage?: { prompt_tokens?: number, completion_tokens?: number, total_tokens?: number },
  *   error?: unknown
  * }} OpenRouterChatResponse
  */
@@ -356,14 +378,70 @@ async function releaseIssue(issue, reason) {
  * @typedef {{ result?: { response?: string } }} CfTextResponse
  */
 
-const SYSTEM_PROMPT = `You are a video script planner. You output ONLY valid JSON. No markdown, no preamble, no explanation.
-Generate a vertical short video plan (1080x1920) in Japanese.
-Requirements:
-- Exactly 6 to 8 scenes
-- Total duration ${TARGET_MIN}-${TARGET_MAX} seconds (sum of every scene's "seconds")
-- Each scene: narration (spoken text, natural Japanese, 1-2 sentences), image_prompt (English, detailed, no text/letters in the image), seconds (3-15)
-- A catchy hook line in Japanese
-- 3-10 hashtags for social media`;
+/**
+ * 構造化出力に対応したモデルに渡す JSON Schema。
+ *
+ * ここを渡せるモデルは «スキーマから外れた出力ができない» ので、
+ * 1 回で通る。渡せないモデルのためにプロンプト側の指示も残してある。
+ * additionalProperties: false と required は strict モードの必須条件。
+ */
+export const PLAN_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title', 'hook', 'scenes', 'hashtags'],
+  properties: {
+    title: { type: 'string' },
+    hook: { type: 'string' },
+    scenes: {
+      type: 'array',
+      minItems: 6,
+      maxItems: 8,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['narration', 'image_prompt', 'seconds'],
+        properties: {
+          narration: { type: 'string' },
+          image_prompt: { type: 'string' },
+          seconds: { type: 'number' },
+        },
+      },
+    },
+    hashtags: { type: 'array', minItems: 3, maxItems: 10, items: { type: 'string' } },
+  },
+};
+
+/**
+ * 1 シーンの目安秒数と、そこに収まる日本語の長さ。
+ *
+ * ナレーションの «長さ» を秒で指示しても、モデルは日本語の発話速度を
+ * 知らないので守れない。文字数で指示しても、漢字とかなで読む時間が倍違う。
+ * そこでモーラ（拍）で渡す。lib/text.mjs の推定は edge-tts の実測に対して
+ * 誤差 8% 程度なので、ここで «1 シーン N モーラまで» と言えば実尺が収まる。
+ *
+ * 字幕側の制約も同時に効く: 1 枚のカードは 2 行 x 11 文字なので、
+ * 1 文が長すぎるとカードが増え、1 枚あたりの表示時間が読む速度を下回る。
+ */
+const SCENE_SECONDS = 6.5;
+const SCENE_MORA = moraBudget(SCENE_SECONDS);
+
+const SYSTEM_PROMPT = `You are a video script planner for Japanese vertical short videos (1080x1920).
+You output ONLY valid JSON. No markdown, no preamble, no explanation.
+
+Hard requirements:
+- Exactly 6 to 8 scenes; the sum of "seconds" must be ${TARGET_MIN}-${TARGET_MAX}
+- "narration": natural spoken Japanese. Keep each scene to about ${SCENE_MORA} mora
+  (a mora is one kana beat; most kanji read as 2). That is roughly 25-35 Japanese
+  characters. Write 1-2 short sentences, never one long one.
+- "image_prompt": English, concrete, one single subject, no text or letters in the image
+- "seconds": 3-15, your estimate for that scene's narration
+- "hook": one Japanese line that makes someone stop scrolling, under 20 characters
+- "hashtags": 3-10, Japanese or English, no '#' prefix
+
+Style of the narration:
+- Short sentences. One idea per sentence. No filler, no "いかがでしたか".
+- Speak to one person, not an audience.
+- The last scene must land a single clear statement, not a summary.`;
 
 function buildUserPrompt(brief, feedback) {
   const base = `Based on this brief, create a video plan:
@@ -395,8 +473,75 @@ function extractJson(content) {
 }
 
 /**
- * OpenRouter のモデル一覧から、prompt / completion 単価がゼロのものを拾う。
+ * プラン生成に «使える» 無料モデルか。
+ *
+ * 条件は 3 つ。
+ *   1. 入出力の単価が両方ゼロ（無料枠のみという制約）
+ *   2. テキストを入力に取れる
+ *   3. テキスト «だけ» を出力する
+ *
+ * 3 が要るのは、OpenRouter の無料枠に音楽生成モデル
+ * (google/lyria-3-*) が混ざっているため。あれは output_modalities に
+ * text と audio の両方を持つので「text を出せる」条件だけでは弾けない。
+ * 画像生成モデルも同様。ここで落としておかないと、JSON を書けない相手に
+ * 無料枠の呼び出しを使ってしまう。
+ *
+ * @param {OpenRouterModel} m
+ */
+export function isUsableFreeTextModel(m) {
+  const p = m.pricing || {};
+  const zero = (v) => v !== undefined && parseFloat(v) === 0;
+  if (!zero(p.prompt) || !zero(p.completion)) return false;
+
+  const modality = m.architecture?.modality || '';
+  if (!modality.includes('text')) return false;
+
+  const outputs = m.architecture?.output_modalities;
+  if (outputs) {
+    if (!outputs.includes('text')) return false;
+    // text 以外を出せるモデルは «テキスト生成器» ではない
+    if (outputs.some((o) => o !== 'text')) return false;
+  }
+  return true;
+}
+
+/**
+ * JSON を守らせる手段をどれだけ持っているか。大きいほど先に試す。
+ *   2 = JSON Schema を強制できる（構造化出力）
+ *   1 = JSON モードは指定できる
+ *   0 = プロンプトで «JSON だけ出せ» と頼むしかない
+ *
+ * @param {OpenRouterModel} m
+ */
+export function structuredOutputRank(m) {
+  const params = m.supported_parameters || [];
+  if (params.includes('structured_outputs')) return 2;
+  if (params.includes('response_format')) return 1;
+  return 0;
+}
+
+/**
+ * モデルの能力に合わせた response_format。
+ * 対応していないモデルに渡すと 400 を返す実装があるので、必ず分岐する。
+ *
+ * @param {number} rank structuredOutputRank の値
+ */
+export function responseFormatFor(rank) {
+  if (rank === 2) {
+    return {
+      type: 'json_schema',
+      json_schema: { name: 'video_plan', strict: true, schema: PLAN_JSON_SCHEMA },
+    };
+  }
+  if (rank === 1) return { type: 'json_object' };
+  return undefined;
+}
+
+/**
+ * OpenRouter のモデル一覧から、プラン生成に使える無料モデルを拾う。
  * この endpoint は認証不要。失敗しても致命的ではないので空配列を返す。
+ *
+ * @returns {Promise<Array<{ id: string, rank: number }>>} 試す順
  */
 async function discoverFreeModels() {
   try {
@@ -404,33 +549,42 @@ async function discoverFreeModels() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const { data } = /** @type {{ data: OpenRouterModel[] }} */ (await res.json());
 
-    const free = data.filter((m) => {
-      const p = m.pricing || {};
-      const zero = (v) => v !== undefined && parseFloat(v) === 0;
-      if (!zero(p.prompt) || !zero(p.completion)) return false;
-      // テキスト→テキストが使えるものだけ
-      const mod = m.architecture?.modality || '';
-      const outputs = m.architecture?.output_modalities;
-      if (outputs && !outputs.includes('text')) return false;
-      return mod.includes('text');
-    });
+    const free = data.filter(isUsableFreeTextModel);
 
-    // 文脈長が長い順。プランのプロンプトは短いが、
-    // 極端に小さいモデルは JSON を守れないことが多いので目安にする。
-    const ids = free
-      .sort((a, b) => (b.context_length || 0) - (a.context_length || 0))
-      .map((m) => m.id)
-      .slice(0, MAX_DISCOVERED);
+    // 並び順は «JSON を確実に返せるか» で決める。文脈長ではない。
+    //
+    // 以前は context_length の降順だった。これだと google/lyria-3-pro-preview
+    // のような «音楽生成モデル» が先頭に来る。lyria は output_modalities に
+    // text を含み context_length が最大値なので、旧フィルタと旧ソートの両方を
+    // すり抜けて «プラン生成の第一候補» になっていた。音楽モデルに JSON を
+    // 書かせようとして失敗し、無料枠の呼び出し回数だけが減っていた。
+    //
+    // 構造化出力に対応しているモデルは JSON スキーマを強制できるので、
+    // 1 回で通る確率が段違いに高い。そこを最優先にする。
+    const ranked = free
+      .map((m) => ({ id: m.id, rank: structuredOutputRank(m), ctx: m.context_length || 0 }))
+      .sort((a, b) => b.rank - a.rank || b.ctx - a.ctx)
+      .slice(0, MAX_DISCOVERED)
+      .map(({ id, rank }) => ({ id, rank }));
 
-    console.log(`Discovered ${free.length} free models on OpenRouter; trying: ${ids.join(', ')}`);
-    return ids;
+    console.log(
+      `Discovered ${free.length} free text models on OpenRouter; trying: ` +
+        ranked.map((r) => `${r.id}${r.rank ? `[json:${r.rank}]` : ''}`).join(', '),
+    );
+    return ranked;
   } catch (err) {
     console.warn(`Could not fetch OpenRouter model list: ${err.message}`);
     return [];
   }
 }
 
-async function callOpenRouter(model, brief, feedback) {
+/**
+ * @param {string} model
+ * @param {string} brief
+ * @param {string} feedback
+ * @param {number} rank structuredOutputRank の値（既定 0 = 素のプロンプト頼み）
+ */
+async function callOpenRouter(model, brief, feedback, rank = 0) {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new Error('OPENROUTER_API_KEY is not set');
 
@@ -449,7 +603,10 @@ async function callOpenRouter(model, brief, feedback) {
         { role: 'user', content: buildUserPrompt(brief, feedback) },
       ],
       temperature: 0.7,
-      max_tokens: 2000,
+      // 8 シーン分の JSON で 1,200 トークン前後。2,000 で足りるが、
+      // 無料枠は «トークン数» でも絞られるので余らせすぎない。
+      max_tokens: 1600,
+      ...(responseFormatFor(rank) ? { response_format: responseFormatFor(rank) } : {}),
     }),
   });
 
@@ -465,6 +622,15 @@ async function callOpenRouter(model, brief, feedback) {
   const content = json.choices?.[0]?.message?.content?.trim();
   if (!content) throw new Error('Empty response from OpenRouter');
 
+  // 無料枠はトークンでも絞られるので、何をどれだけ使ったかを残す。
+  const u = json.usage;
+  if (u) {
+    console.log(
+      `  tokens: ${u.prompt_tokens ?? '?'} in / ${u.completion_tokens ?? '?'} out` +
+        `${rank > 0 ? ` (structured output rank ${rank})` : ''}`,
+    );
+  }
+
   return extractJson(content);
 }
 
@@ -473,13 +639,13 @@ async function callOpenRouter(model, brief, feedback) {
  * 画像生成で使う CF の認証情報をそのまま使えるので、
  * OpenRouter の無料枠が全滅してもループは止まらない。
  */
-async function callWorkersAI(brief, feedback) {
+async function callWorkersAI(model, brief, feedback) {
   const accountId = process.env.CF_ACCOUNT_ID;
   const token = process.env.CF_API_TOKEN;
   if (!accountId || !token) throw new Error('CF_ACCOUNT_ID / CF_API_TOKEN are not set');
 
   const res = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${CF_TEXT_MODEL}`,
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`,
     {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -488,7 +654,7 @@ async function callWorkersAI(brief, feedback) {
           { role: 'system', content: SYSTEM_PROMPT },
           { role: 'user', content: buildUserPrompt(brief, feedback) },
         ],
-        max_tokens: 2000,
+        max_tokens: 1600,
         temperature: 0.7,
       }),
     },
@@ -506,25 +672,43 @@ async function callWorkersAI(brief, feedback) {
   return extractJson(content);
 }
 
-/** モデルごと即座に見切るべきエラー（そのモデルでは何度やっても無駄なもの） */
+/**
+ * モデルごと即座に見切るべきエラー（そのモデルでは何度やっても無駄なもの）。
+ *
+ * 400/404 = 廃止・不正なスラッグ・スキーマ不一致、
+ * 401/403 = 権限なし、402 = 残高切れ、429 = 無料枠の上限。
+ *
+ * OpenRouter だけを見ていたせいで、Cloudflare 側の 404（存在しないモデル ID）
+ * を «一時的な失敗» と誤認して投げ直していた。両方の接頭辞を見る。
+ */
 function isModelDead(message) {
-  // 404/403/400 = 廃止・権限なし・不正なスラッグ、429 = 無料枠の上限
-  return /OpenRouter (400|401|402|403|404|429)/.test(message);
+  return /(OpenRouter|Workers AI) (400|401|402|403|404|429)/.test(message);
 }
 
 /** 候補モデルを順に試して、Zod 検証を通るプランが出たら返す */
 async function generatePlan(brief) {
   const discovered = await discoverFreeModels();
 
-  // 明示指定 → 無料オートルーター → 実行時に見つけた無料モデル
-  const candidates = [...new Set([...MANUAL_MODELS, 'openrouter/free', ...discovered])];
-  console.log(`Model candidates (${candidates.length}): ${candidates.join(', ')}`);
+  // 明示指定 → 無料オートルーター → 実行時に見つけた無料モデル。
+  // rank は «JSON をどれだけ強制できるか»（structuredOutputRank）。
+  // 人が指定したものと openrouter/free は能力が分からないので 0 から入り、
+  // 失敗したら次へ進む。
+  const seen = new Set();
+  const candidates = [
+    ...MANUAL_MODELS.map((id) => ({ id, rank: 0 })),
+    { id: 'openrouter/free', rank: 0 },
+    ...discovered,
+  ].filter(({ id }) => !seen.has(id) && seen.add(id));
+
+  console.log(
+    `Model candidates (${candidates.length}): ${candidates.map((c) => c.id).join(', ')}`,
+  );
 
   let feedback = null;
   let lastError;
   let calls = 0;
 
-  for (const model of candidates) {
+  for (const { id: model, rank } of candidates) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (calls >= MAX_TOTAL_CALLS) {
         console.warn(`Reached the ${MAX_TOTAL_CALLS}-call budget; giving up on OpenRouter.`);
@@ -534,7 +718,7 @@ async function generatePlan(brief) {
 
       try {
         console.log(`[${calls}] ${model} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-        const plan = PlanSchema.parse(await callOpenRouter(model, brief, feedback));
+        const plan = PlanSchema.parse(await callOpenRouter(model, brief, feedback, rank));
         console.log(`Plan validated (model: ${model}).`);
         return plan;
       } catch (err) {
@@ -554,24 +738,30 @@ async function generatePlan(brief) {
     if (calls >= MAX_TOTAL_CALLS) break;
   }
 
-  // OpenRouter が全滅した場合のみ Cloudflare へ
+  // OpenRouter が全滅した場合のみ Cloudflare へ。
+  // ここも 1 本ではなく階梯にする（存在しない ID で詰まないように）。
   if (process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN) {
     console.warn('\nAll OpenRouter candidates failed. Falling back to Cloudflare Workers AI.');
-    console.warn(
-      `NOTE: ${CF_TEXT_MODEL} は画像生成と同じ 1 日 10,000 neurons を消費します。`,
-    );
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      try {
-        console.log(`Workers AI ${CF_TEXT_MODEL} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-        const plan = PlanSchema.parse(await callWorkersAI(brief, feedback));
-        console.log(`Plan validated (model: ${CF_TEXT_MODEL}).`);
-        return plan;
-      } catch (err) {
-        lastError = err;
-        feedback = err.message.substring(0, 500);
-        console.error(`  Failed: ${feedback}`);
-        if (attempt < MAX_ATTEMPTS) {
-          await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
+    console.warn('NOTE: Workers AI は画像生成と同じ 1 日 10,000 neurons を消費します。');
+
+    for (const model of CF_TEXT_MODELS) {
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        try {
+          console.log(`Workers AI ${model} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
+          const plan = PlanSchema.parse(await callWorkersAI(model, brief, feedback));
+          console.log(`Plan validated (model: ${model}).`);
+          return plan;
+        } catch (err) {
+          lastError = err;
+          feedback = err.message.substring(0, 500);
+          console.error(`  Failed: ${feedback}`);
+          if (isModelDead(err.message)) {
+            console.log('  Model unavailable — trying next Workers AI candidate.');
+            break;
+          }
+          if (attempt < MAX_ATTEMPTS) {
+            await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
+          }
         }
       }
     }
@@ -661,6 +851,7 @@ if (import.meta.main) {
 
 export {
   buildUserPrompt,
+  CF_TEXT_MODELS,
   discoverFreeModels,
   extractJson,
   hasVideoDelivered,

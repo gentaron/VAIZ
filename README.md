@@ -13,14 +13,28 @@ Linear Issue (agent-ready, Todo)
   │
   ▼ plan.mjs — Issue を claim して OpenRouter 無料モデルで動画プラン JSON 生成
   │  out/claim.json, out/plan.json
-  ▼ images.mjs — Cloudflare Workers AI (Flux 1 Schnell) で画像生成
-  │  out/img/{0..N}.jpg
+  ▼ images.mjs — Cloudflare Workers AI でシーン画像を生成（モデル階梯・スタイル統一）
+  │  out/img/{0..N}.jpg + out/img/manifest.json
   ▼ tts.mjs — edge-tts で日本語音声生成
   │  out/audio/{0..N}.wav + out/timing.json
-  ▼ render.mjs — ffmpeg で動画合成 (Ken Burns, xfade, ASS 字幕)
-  │  out/final.mp4
+  ▼ render.mjs — ffmpeg 1 パスで合成（Ken Burns, xfade, 字幕カード, ラウドネス正規化）
+  │  out/final.mp4, out/voice.wav, out/subtitles.ass
+  ▼ qa.mjs — 出来上がりを測って公開可否を判定（不合格なら ここで止まる）
+  │  out/qa.json
   ▼ publish.mjs — GitHub Release (draft) + Linear に動画本体を添付 → In Review
 ```
+
+共通の処理は `scripts/video/lib/` に純粋関数として置いてある。
+ffmpeg も API も触らないので、テストが実物を必要としない。
+
+| lib | 役割 |
+|-----|------|
+| `text.mjs` | 日本語の分割（BudouX）・字幕カード・モーラによる尺推定 |
+| `style.mjs` | スタイルバイブルと決定論的なシード（7 枚の画を 1 本に揃える） |
+| `cf-image.mjs` | 画像モデルの階梯とニューロン見積り |
+| `ffgraph.mjs` | 映像のフィルタグラフと ASS 字幕 |
+| `audio.mjs` | ナレーションの整音・ラウドネス正規化・BGM のダッキング |
+| `qa.mjs` | 品質ゲートの判定基準 |
 
 Issue の供給元は 2 つあり、VAIZ から見ると区別がない。
 
@@ -67,9 +81,17 @@ content-type が二重に飛ぶため、`Headers` で正規化している。
 | `out/claim.json` | JSON `{id, identifier, title}` | plan.mjs (claim 直後) | notify-failure.mjs |
 | `out/plan.json` | JSON | plan.mjs | images.mjs, tts.mjs, render.mjs, publish.mjs |
 | `out/img/{i}.jpg` | JPEG / PNG / WebP (任意サイズ) | images.mjs | render.mjs |
+| `out/img/manifest.json` | JSON `{model, style, seed, vertical, width, height, neurons}` | images.mjs | render.mjs, publish.mjs |
 | `out/audio/{i}.wav` | WAV PCM 24kHz mono | tts.mjs | render.mjs |
-| `out/timing.json` | JSON `[{index, file, duration}]` | tts.mjs | render.mjs |
-| `out/final.mp4` | H.264 / yuv420p / 1080x1920 / 30fps | render.mjs | publish.mjs |
+| `out/timing.json` | JSON `[{index, file, duration}]` | tts.mjs | render.mjs, qa.mjs |
+| `out/voice.wav` | WAV PCM 48kHz mono（整音済みナレーション） | render.mjs | qa.mjs |
+| `out/subtitles.ass` | ASS 字幕 | render.mjs | qa.mjs |
+| `out/final.mp4` | H.264 High / yuv420p / 1080x1920 / 30fps / bt709 | render.mjs | qa.mjs, publish.mjs |
+| `out/qa.json` | JSON `{pass, errors, warnings, findings, measurements}` | qa.mjs | publish.mjs |
+
+`manifest.json` があるのは、render.mjs が «画が縦で来たか» を推測しないため。
+モデルによって 1080x1920 が返るときと正方形が返るときがあり、
+推測を外すと縦の画にさらにぼかし帯を足すか、正方形を全面に引き伸ばすことになる。
 
 `claim.json` を `plan.json` より先に書くのは、プラン生成でコケたときにも「どの Issue を掴んでいたか」を失敗通知に伝えるため。
 
@@ -101,10 +123,17 @@ content-type が二重に飛ぶため、`Headers` で正規化している。
 
 ```
 clip[i] の尺       = 0.3s + narration[i] の実測尺 + 0.3s
-clip[i] の開始位置 = clip[i-1] の開始位置 + clip[i-1] の尺 - 0.4s (xfade の重なり)
+clip[i] の開始位置 = clip[i-1] の開始位置 + clip[i-1] の尺 - 0.35s (xfade の重なり)
 音声[i] の開始位置 = clip[i] の開始位置 + 0.3s
-字幕[i] の表示区間 = 音声[i] と完全に一致
+xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使う）
+字幕              = 音声[i] の区間を、カードごとにモーラ比で分配
 ```
+
+字幕はシーンごとに 1 枚ではなく «読める単位» のカードに割る。
+シーン全文（6 秒で 40 文字前後）を 1 枚に出すには文字を小さくするしかなく、
+スマホ・片手・音声オフでは読み切れない。文節で割って 1 枚 2 行 x 11 文字に収めれば
+80px まで上げられる。各カードの表示時間は、そのカードの推定モーラ数の比で
+シーンの実測尺を割って決める（モーラ推定は edge-tts 実測に対して誤差 8% 程度）。
 
 ## 必要 Secrets
 
@@ -125,22 +154,103 @@ clip[i] の開始位置 = clip[i-1] の開始位置 + clip[i-1] の尺 - 0.4s (x
 | `OPENROUTER_MODELS` | (なし) | カンマ区切り。指定すると最優先で試す |
 | `TTS_VOICE` | `ja-JP-NanamiNeural` | edge-tts の音声（男性なら `ja-JP-KeitaNeural`） |
 | `TTS_RATE` | `+0%` | 読み上げ速度（例 `+10%`） |
-| `CF_TEXT_MODEL` | `@cf/meta/llama-3.1-8b-instruct-fast` | OpenRouter 全滅時のフォールバック |
+| `TTS_PROXY` | (なし) | edge-tts に渡すプロキシ。CI は直結なので不要 |
+| `CF_TEXT_MODEL` | (階梯) | カンマ区切り。OpenRouter 全滅時のフォールバックを上書きする |
+| `CF_IMAGE_MODEL` | (階梯) | 画像モデルを 1 本に固定する |
+| `VAIZ_TRY_NATIVE_VERTICAL` | `1` | `0` で未検証の縦生成モデルを試さない |
+| `VAIZ_IMAGE_NEURONS` | `8000` | 画像に使ってよい 1 日のニューロン上限 |
+| `VAIZ_CRF` | `20` | H.264 の品質。上げるとファイルが小さく・粗くなる |
+| `VAIZ_BGM` | (なし) | `off` で `assets/bgm/` を無視する |
+| `VAIZ_MORA_PER_SEC` | `6.85` | 発話速度。声や `TTS_RATE` を変えたら測り直す |
 
 ### モデルの選び方
 
 無料モデルのスラッグは予告なく有料化されるので、一覧をハードコードしていない。
-実行時に OpenRouter の `/api/v1/models`（認証不要）から prompt / completion 単価が
-ゼロのモデルを拾い、文脈長の長い順に試す。
+実行時に OpenRouter の `/api/v1/models`（認証不要）から拾う。
+
+絞り方は 2 段階。
+
+1. **使えるものだけ残す** — 入出力の単価がゼロで、テキスト «だけ» を出力するもの。
+   無料枠には音楽生成モデル（`google/lyria-3-*`）も混ざっている。あれは
+   `output_modalities` に `text` と `audio` の両方を持ち `context_length` が
+   カタログ最大なので、「text を出せる」条件と「文脈長の降順」の両方を
+   すり抜けて **毎回いちばん最初に呼ばれていた**。JSON を書けない相手に
+   無料枠の呼び出しを使っていたことになる。
+2. **JSON を守らせやすい順に並べる** — `structured_outputs` に対応していれば
+   JSON Schema を強制できるので 1 回で通る。次が `response_format`（JSON モード）。
+   どちらも無ければプロンプトで «JSON だけ出せ» と頼むしかない。
+   並び順はこの能力が第一で、文脈長は同点のときの目安にしか使わない。
 
 ```
 OPENROUTER_MODELS の指定  →  openrouter/free (オートルーター)
-  →  実行時に見つけた無料モデル 上位6件  →  Cloudflare Workers AI
+  →  実行時に見つけた無料モデル 上位6件（構造化出力に対応したものから）
+  →  Cloudflare Workers AI の階梯
 ```
 
-404 / 403 / 429 が返ったモデルは再試行せず次の候補へ送る（そのキーでは何度叩いても同じなので）。
-全滅した場合のみ Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct-fast`) に落ちる。
+400 / 401 / 402 / 403 / 404 / 429 が返ったモデルは再試行せず次の候補へ送る
+（そのキーでは何度叩いても同じなので）。これは OpenRouter と Workers AI の
+両方に効く。以前は OpenRouter のエラーしか見ていなかったので、CF 側の 404 を
+«一時的な失敗» と誤認して投げ直していた。
+
+全滅した場合のみ Cloudflare Workers AI に落ちる。こちらも 1 本ではなく階梯で、
+安い順に `granite-4.0-h-micro` → `llama-3.1-8b-instruct-fp8` → `qwen3-30b-a3b-fp8`。
 CF は画像生成と同じ 1 日 10,000 neurons を食うので、あくまで最後の砦。
+
+### 画像モデルの階梯
+
+縦型動画なので 1080x1920 を直接出せるモデルが望ましい。無料枠（1 日 10,000
+neurons）に収まるかで決まる。
+
+| モデル | 1080x1920 1 枚 | 7 枚 | 判定 |
+|--------|---------------|------|------|
+| `flux-2-klein-4b` | 約 313 | 約 2,200 | 収まる（第一候補） |
+| `flux-2-klein-9b` | 約 1,558 | 約 10,900 | わずかに超える |
+| `leonardo/phoenix-1.0` | 約 6,610 | — | 論外 |
+| `leonardo/lucid-origin` | 約 7,680 | — | 論外（1 日 1 枚） |
+| `flux-1-schnell` (1024 正方) | 約 96 | 約 672 | 下限として常用 |
+
+`flux-1-schnell` の入力スキーマは `{prompt, steps}` **だけ**で、width も height も
+seed も negative_prompt も無い（2026-12 時点の公開スキーマで確認）。
+つまり出力は正方形で、縦にするには render.mjs 側でぼかし帯を足すしかない。
+あの letterbox は意匠ではなくモデルの制約の影。
+
+`flux-2-klein` の公開入力スキーマは `{multipart: {body, contentType}}` までしか
+書かれておらず、`body` のフィールド名が公開されていない（docs にも用例が無く、
+docs 検索 API も空を返す）。そこで **推測したフィールド名で投げてみて、
+400 が返ったらその場で階梯を下る**。400 はニューロンを消費しないので、
+試す代償は 1 リクエスト分の時間だけ。Cloudflare が公開した日に推測が当たっていれば
+自動で縦生成に上がり、外れていてもパイプラインは止まらない。
+試させたくなければ `VAIZ_TRY_NATIVE_VERTICAL=0`。
+
+### 7 枚の画を 1 本に見せる
+
+シーンのプロンプトだけを投げると、7 枚が «別の映画の断片» になる。対策は 2 つ。
+
+- **スタイルバイブル** — 全シーンに同じ «撮り方»（照明・レンズ・粒子・配色）を足す。
+  `lib/style.mjs` に 6 種類あり、Linear の issue 識別子から決定論的に選ぶ。
+  同じ issue を再実行すれば同じ画になり、日が変われば変わる。
+- **同一シード** — シードを受け付けるモデルでは全シーンで同じ値を使う。
+  拡散モデルは同じシードだと構図と配色の癖が揃う。
+
+どのプリセットも「画の中に文字を描かせない」「縦構図で上下に余白を空ける」を
+negative / positive の両方で指定している。AI 画像の文字は必ず崩れるし、
+字幕と UI が乗る帯は絵の側で空けておく必要がある。
+
+### 音
+
+ナレーションは放送の順序どおりに処理する。
+
+```
+ハイパス 85Hz → 軽い圧縮 (2.5:1) → ラウドネス正規化 (EBU R128, 2 パス) → リミッタ
+```
+
+TikTok / Reels / Shorts はいずれも -14 LUFS 前後に正規化して再生するので、
+そこに合わせる。正規化は 2 パス（先に解析だけ走らせて測定値を渡す）にしてあり、
+線形ゲインで効くので原音の抑揚が残る。
+
+BGM は既定で入れていない。`assets/bgm/` に音楽ファイルを 1 つ置けば、
+ナレーションを鍵にしたサイドチェインで沈めながら自動で敷く（理由は
+`assets/bgm/README.md`）。
 
 ## ローカル実行
 
@@ -149,7 +259,8 @@ bun install
 bun run video:plan      # → out/claim.json, out/plan.json
 bun run video:images    # → out/img/
 bun run video:tts       # → out/audio/ + out/timing.json
-bun run video:render    # → out/final.mp4
+bun run video:render    # → out/final.mp4, out/voice.wav, out/subtitles.ass
+bun run video:qa        # → out/qa.json (不合格なら終了コード 1)
 bun run video:publish   # → GitHub Release (draft)
 ```
 
@@ -158,6 +269,35 @@ bun run video:publish   # → GitHub Release (draft)
 > ffmpeg は ubuntu-24.04 のランナーイメージから外されているので、ワークフローで `apt-get install ffmpeg` している。ubuntu-22.04 時代のプリインストール前提ではもう動かない。
 
 `images.mjs` は生成済みの `out/img/{i}.*` を読み飛ばすので、途中で落ちても再実行で続きから走る。
+
+## 品質ゲート
+
+`qa.mjs` は `out/final.mp4` を測り、公開してよい品質かを判定する。
+error が 1 件でもあれば終了コード 1 を返し、ワークフローは publish に進まない。
+
+これが要るのは、**このパイプラインの失敗がほとんど例外の形を取らない**から。
+
+- zoompan の式が NaN になれば、真っ黒な動画が終了コード 0 で出る
+- 音声の map を間違えれば、無音の動画が終了コード 0 で出る
+- フォントが無ければ、字幕が豆腐 (□□□) の動画が終了コード 0 で出る
+- ナレーションを詰め込みすぎれば、読めない速さの字幕が «正常に» 出る
+
+どれも ffmpeg にとっては成功で、検査が無ければ publish.mjs が黙って Linear に添付する。
+人間が気づくのは公開したあとになる。
+
+| 判定 | 内容 | 水準 |
+|------|------|------|
+| 解像度 / 画素形式 / fps | 1080x1920 / yuv420p / 30 | error |
+| 色の申告 | bt709（primaries / transfer / space） | warn |
+| 音声ストリーム | 存在すること / 48kHz / 2ch / aac | error（存在）, warn（形式） |
+| 尺 | `timing.json` の合計との差が 1.5s 以内 | error |
+| 黒画面 | 連続 0.6s 以内（xfade より長ければ異常） | error |
+| 無音 / クリップ | 最大音量が -50dB 超かつ 0dB 未満 | error |
+| ラウドネス | -14 LUFS ± 2、True Peak | warn |
+| 字幕 | 1 枚 0.9s 以上 / 2 行以内 / 幅 11 以内 / 豆腐が無い | error（幅・行数・豆腐）, warn（表示時間） |
+| ファイルサイズ | 95MB 以下 | warn |
+
+警告は公開を止めないが `out/qa.json` に残り、publish.mjs が Linear のコメントに載せる。
 
 ## テスト
 
@@ -173,9 +313,13 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 
 | 対象 | 何を固定しているか |
 |---|---|
-| `render.mjs` | タイムライン計算 (0.3s の無音余白 / 0.4s の xfade)、ASS の時刻書式、`{}` `\` の無害化、日本語の禁則処理付き折り返し、Ken Burns のズーム式 |
-| `plan.mjs` | `PlanSchema` の境界 (シーン 6〜8、総尺 35〜80s、1 シーン 3〜15s)、フェンスや前置き付き応答からの JSON 抽出、モデル死活判定 |
-| `images.mjs` | マジックバイトからの拡張子判定、429/5xx の再試行判定 |
+| `lib/text.mjs` | 文節分割、行長の均し、禁則処理、字幕カードの割り方と尺の配分、モーラ推定の精度（edge-tts 実測 10 文に対して誤差 15% 以内） |
+| `lib/style.mjs` | 決定論的なスタイル選択とシード、「文字を描かせない」「上下に余白」の指定 |
+| `lib/cf-image.mjs` | タイル数とニューロン見積り、階梯の順序、どの HTTP ステータスで «下る / 再試行する / 諦める» か |
+| `lib/ffgraph.mjs` | タイムライン計算 (0.3s の無音余白 / 0.35s の xfade)、xfade の offset が clipStart と一致すること、縦画と正方画でフィルタが分岐すること、ASS の時刻書式と `{}` `\` の無害化、字幕の安全域、Ken Burns のズーム式 |
+| `lib/audio.mjs` | 遅延量と `normalize=0`、loudnorm の測定値パース（無音の `-inf` を渡さない）、BGM のダッキングと音量差 |
+| `lib/qa.mjs` | «通すべきものを通し、止めるべきものを止める» 両方向 |
+| `plan.mjs` | `PlanSchema` の境界 (シーン 6〜8、総尺 35〜80s、1 シーン 3〜15s)、JSON 抽出、モデル死活判定、無料モデルの選別（音楽モデルを落とすこと）と並び順 |
 | `publish.mjs` | GitHub API ヘッダの固定 (API バージョンの暗黙アップグレード防止) |
 
 各スクリプトの `main()` は `if (import.meta.main)` で囲ってある。テストから import しても
@@ -236,10 +380,15 @@ Todo から拾ったものは Todo へ、In Progress / In Review から救済し
 | サービス | 用途 | ライセンス | コスト |
 |----------|------|------------|--------|
 | OpenRouter (無料モデル) | プラン生成 | — | 無料 |
-| Cloudflare Workers AI (Flux 1 Schnell) | 画像生成 | Apache 2.0 | 無料枠内 |
+| Cloudflare Workers AI (FLUX) | 画像生成 | Apache 2.0 | 無料枠内 (10,000 neurons/日) |
 | edge-tts | 日本語 TTS | GPL-3.0 (CLI) | 無料 / APIキー不要 |
-| Cloudflare Workers AI (Llama 3.1 8B) | プラン生成のフォールバック | — | 無料枠内（画像と共用） |
+| Cloudflare Workers AI (Granite / Llama / Qwen) | プラン生成のフォールバック | — | 無料枠内（画像と共用） |
+| BudouX | 日本語の文節分割 | Apache 2.0 | 無料 / オフライン |
 | ffmpeg | 動画合成 | LGPL/GPL | 無料（apt で導入） |
+
+BudouX は Google の軽量な分割器で、辞書を持たず（学習済みモデルが JSON で同梱）
+オフラインで動く。形態素解析器（MeCab / unidic）は精度が上だが CI で数百 MB に
+なるので採っていない。
 
 ### なぜ Kokoro を使っていないか
 

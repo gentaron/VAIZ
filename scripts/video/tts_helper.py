@@ -24,6 +24,10 @@ import wave
 
 DEFAULT_VOICE = os.environ.get("TTS_VOICE", "ja-JP-NanamiNeural")
 DEFAULT_RATE = os.environ.get("TTS_RATE", "+0%")
+# edge-tts (aiohttp) は自前で DNS を引くので HTTPS_PROXY を見ない。
+# プロキシ越しの環境でだけ --proxy を渡したいので、専用の変数で受ける。
+# CI (GitHub Actions) では未設定 = 直結なので何も変わらない。
+TTS_PROXY = os.environ.get("TTS_PROXY", "")
 SAMPLE_RATE = 24000
 MAX_ATTEMPTS = 3
 
@@ -73,6 +77,8 @@ def synthesize(text: str, voice: str, rate: str, output: str) -> bool:
             "--rate", rate,
             "--write-media", mp3_path,
         ]
+        if TTS_PROXY:
+            cmd += ["--proxy", TTS_PROXY]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             log(f"  [edge-tts] exit {r.returncode}: {tail(r.stderr)}")
