@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "infocollect-kb": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "-p",
+        "github:gentaron/technical-source-index",
+        "infocollect-kb"
+      ],
+      "env": {
+        "INFOCOLLECT_KB_URL": "https://raw.githubusercontent.com/gentaron/technical-source-index/HEAD/docs/kb"
+      }
+    },
+    "forge": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "-p",
+        "github:gentaron/technical-source-index",
+        "forge",
+        "mcp"
+      ]
+    }
+  }
+}

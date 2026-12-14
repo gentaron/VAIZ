@@ -158,9 +158,19 @@ jobs:
           VAIZ_CRF: ${{ vars.VAIZ_CRF || '20' }}
         run: bun run video:render
 
-      # ── Quality gate ──────────────────────────────────────
+      # ── 品質ゲート ────────────────────────────────────────
       # 真っ黒・無音・豆腐字幕・尺ずれは、どれも ffmpeg にとっては «成功» で、
       # 検査が無ければそのまま Linear に届いてしまう。公開の手前で測って止める。
+      #
+      # 2 段ある。video:validate (#32) はコーデック・画素形式・色範囲・解像度・
+      # fps・尺の «契約» を ffprobe 1 回で見る。video:qa はその上に黒画面・無音・
+      # クリップ・ラウドネス・字幕（表示時間 / 行数 / 幅 / 豆腐）を足す。
+      # 検査範囲は qa が validate を包含しているので、qa を信用できたら
+      # validate は畳んでよい。今は安い方を先に置いて早く落とす。
+      - name: Validate offline final-video contract
+        if: steps.plan.outputs.found == 'true'
+        run: bun run video:validate
+
       - name: Quality gate
         if: steps.plan.outputs.found == 'true'
         run: bun run video:qa

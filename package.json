@@ -11,7 +11,10 @@
     "video:qa": "bun scripts/video/qa.mjs",
     "video:publish": "bun scripts/video/publish.mjs",
     "test": "bun test",
-    "typecheck": "tsc --noEmit -p jsconfig.json"
+    "typecheck": "tsc --noEmit -p jsconfig.json",
+    "video:plan:brief": "bun scripts/video/plan-brief.mjs",
+    "video:validate": "bun scripts/video/validate-final.mjs",
+    "video:diversity": "bun scripts/video/seed-diversity.mjs"
   },
   "dependencies": {
     "budoux": "^0.10.5",

@@ -12,6 +12,7 @@ import {
   MAX_LINE_WIDTH,
   MIN_CARD_SECONDS,
   sceneVideoChain,
+  finalVideoFilter,
   SUB_MARGIN_V,
   XFADE_DUR,
 } from '../scripts/video/lib/ffgraph.mjs';
@@ -223,6 +224,30 @@ describe('buildASS', () => {
 describe('sceneVideoChain', () => {
   // ffmpeg は壊れたグラフでもしばしば «成功» し、真っ黒な動画を返す。
   // だから形で縛る。
+
+  // #33 の回帰防止。画像モデルが返す JPEG はフルレンジ (pc) で来る。
+  // 変換はグラフの «最後» でやる。各シーンの先頭でやっても、途中の
+  // zoompan が内部の拡大縮小でフルレンジへ戻してしまう（実測: 0-247）。
+  test('色の範囲の変換は zoompan のあと、最終段で掛かる', () => {
+    const f = finalVideoFilter('subtitles.ass');
+    // 3 つが揃ってはじめて効く:
+    //   format=yuv420p が先 / setrange=pc で入力を明示 / setrange=tv で旗を立て直す
+    expect(f).toContain(
+      'format=yuv420p,setrange=pc,scale=in_range=pc:out_range=tv,setrange=tv',
+    );
+    // 字幕より «あと»。先に掛けると焼いた白まで二重に圧縮される。
+    expect(f.indexOf('ass=')).toBeLessThan(f.indexOf('out_range=tv'));
+    expect(f).toContain('setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709');
+  });
+
+  test('シーンのチェーンは範囲の変換を持たない（最終段に一本化した）', () => {
+    for (const vertical of [true, false]) {
+      for (const chain of sceneVideoChain({ index: 0, frames: 150, vertical })) {
+        expect(chain).not.toContain('out_range=tv');
+        expect(chain).not.toContain('setrange=');
+      }
+    }
+  });
 
   test('縦の画は全面に使う（ぼかし帯を足さない）', () => {
     const chains = sceneVideoChain({ index: 0, frames: 150, vertical: true });

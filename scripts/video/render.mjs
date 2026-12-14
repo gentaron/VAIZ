@@ -43,6 +43,7 @@ import {
   FPS,
   H,
   sceneVideoChain,
+  finalVideoFilter,
   W,
 } from './lib/ffgraph.mjs';
 
@@ -228,20 +229,30 @@ async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmP
   const chains = [];
   timeline.scenes.forEach((s, i) => {
     chains.push(
-      ...sceneVideoChain({ index: i, frames: Math.round(s.clipDur * FPS), vertical }),
+      ...sceneVideoChain({
+        index: i,
+        frames: Math.round(s.clipDur * FPS),
+        vertical,
+      }),
     );
   });
 
   const cat = concatXfade(timeline);
   chains.push(...cat.chains);
   // 字幕は xfade のあとに焼く。前に焼くと、繋ぎ目で字幕まで溶ける。
-  chains.push(
-    `${cat.label}ass=${assName},` +
-      `setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]`,
-  );
+  // 色の範囲と空間もここで確定させる（理由は finalVideoFilter に書いた）。
+  chains.push(`${cat.label}${finalVideoFilter(assName)}[vout]`);
 
   const audio = finalAudioGraph({ voiceInput, bgmInput, measured });
   chains.push(...audio.chains);
+
+  // フィルタグラフの不具合は «ffmpeg が成功して、見た目だけ違う» 形で出る。
+  // 目で確かめたいときのための出口。
+  if (process.env.VAIZ_DUMP_GRAPH === '1') {
+    console.error('--- filter_complex ---');
+    for (const c of chains) console.error(c);
+    console.error('--- /filter_complex ---');
+  }
 
   ff(
     [

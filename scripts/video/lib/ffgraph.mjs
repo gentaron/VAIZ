@@ -155,13 +155,13 @@ export function sceneVideoChain({ index: i, frames, vertical }) {
 
   if (vertical) {
     return [
-      `[${i}:v]scale=${bigW}:${bigH}:force_original_aspect_ratio=increase,` +
+      `[${i}:v]${normalize},scale=${bigW}:${bigH}:force_original_aspect_ratio=increase,` +
         `crop=${bigW}:${bigH},setsar=1,${motion},${normalize}[v${i}]`,
     ];
   }
 
   return [
-    `[${i}:v]split=2[bg${i}][fg${i}]`,
+    `[${i}:v]${normalize},split=2[bg${i}][fg${i}]`,
     // 小さく縮めてから強くぼかすと、大きい画のまま gblur するより桁違いに速い
     `[bg${i}]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,` +
       `gblur=sigma=10,eq=brightness=-0.06:saturation=0.82,` +
@@ -169,6 +169,51 @@ export function sceneVideoChain({ index: i, frames, vertical }) {
     `[fg${i}]scale=${bigW}:${bigH}:force_original_aspect_ratio=decrease,setsar=1[fgv${i}]`,
     `[bgv${i}][fgv${i}]overlay=(W-w)/2:(H-h)/2,${motion},${normalize}[v${i}]`,
   ];
+}
+
+/**
+ * グラフの最後の一区切り。字幕を焼き、色の«範囲»と«座標»を確定させる。
+ *
+ * 範囲の変換をここ一箇所でやる理由（out/img/0.jpg で実測した）:
+ *
+ *  - 画像モデルが返す JPEG は yuvj420p / color_range=pc（フルレンジ）。
+ *    format=yuv420p はこれを «解釈し直す» だけでなく値も圧縮する:
+ *      素のまま          → YMIN=0  YMAX=255
+ *      format=yuv420p    → YMIN=16 YMAX=235
+ *
+ *  - ところが zoompan は内部の拡大縮小でフルレンジへ戻してしまう。
+ *    ズーム量が動いている間ずっとそうなる（固定ズームなら素通し）:
+ *      format→zoompan            → YMIN=0  YMAX=247
+ *      format→zoompan→ここで変換  → YMIN=16 YMAX=235
+ *
+ *    だから各シーンの先頭で変換しても意味がない。動きのあとに置く。
+ *
+ *  - setrange=pc は «入力はフルレンジ» と明示するため。zoompan を出た時点で
+ *    範囲の旗が落ちており、in_range=auto だと «既に tv» と誤判断する。
+ *    変換後の setrange=tv は、後続が «未指定» と見てまた戻すのを防ぐ。
+ *
+ *  - 注意: ここは «zoompan がフルレンジへ戻している» 前提で一度だけ圧縮する。
+ *    シーンのチェーンから zoompan を外すなら、ここの setrange=pc も外すこと。
+ *    外さないと、既にリミテッドの値をもう一段圧縮する（実測 YMIN=30 YMAX=218）。
+ *
+ *  - 符号化後に YMIN/YMAX だけを測ると 0 と 250 前後が出るが、これは H.264 の
+ *    リンギングで、範囲の誤りではない。確かめるなら YLOW / YHIGH を見る:
+ *      元の JPEG   YLOW=15 YHIGH=222   （フルレンジ）
+ *      可逆の真値  YLOW=61 YHIGH=166   （リミテッド）
+ *      final.mp4   YLOW=64 YHIGH=164   （真値と一致）
+ *
+ *  - setparams は色«空間»の方。無印のままだと再生側が BT.601 と BT.709 を
+ *    取り違える。範囲とは別の話なので、まとめてここで宣言する。
+ *
+ * @param {string} assName 字幕ファイル名（ffmpeg の cwd からの相対）
+ * @returns {string} チェーン本体（前後のラベルは呼び出し側が付ける）
+ */
+export function finalVideoFilter(assName) {
+  return (
+    `ass=${assName},` +
+    `format=yuv420p,setrange=pc,scale=in_range=pc:out_range=tv,setrange=tv,` +
+    `setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`
+  );
 }
 
 /**

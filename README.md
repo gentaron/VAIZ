@@ -1,11 +1,15 @@
-# VAIZ — 完全無料の動画生成ループ
+# VAIZ 動画制作手順
+
+## 対象
+
+企画票を入力し、画像、音声、動画を生成・検証する処理を収録します。個別の実行条件は以下の手順に従います。
 
 Linear から企画を自動で取得し、テキスト→画像→音声→動画を経て GitHub Release に公開するパイプライン。追加課金 API は一切使わない。
 
 ## アーキテクチャ
 
 ```
-Genesis Vault (gentaron/genesisvault)
+Genesis Vault 
   │  記事を生成 → VE-009 Runa が動画ブリーフに変換
   │  → Linear に Todo + agent-ready で起票
   ▼
@@ -112,7 +116,6 @@ content-type が二重に飛ぶため、`Headers` で正規化している。
   "_issue": { "id": "Linear Issue ID", "identifier": "GEN-123" }
 }
 ```
-
 - シーン数: 6〜8
 - 合計秒数: 45〜60 が目標（35〜80 までは通す。実尺は TTS の実測値で決まるので `seconds` は目安）
 - 各シーン秒数: 3〜15
@@ -195,6 +198,11 @@ OPENROUTER_MODELS の指定  →  openrouter/free (オートルーター)
 
 全滅した場合のみ Cloudflare Workers AI に落ちる。こちらも 1 本ではなく階梯で、
 安い順に `granite-4.0-h-micro` → `llama-3.1-8b-instruct-fp8` → `qwen3-30b-a3b-fp8`。
+
+**このフォールバックは既定で無効**（`VAIZ_ALLOW_CF_FALLBACK=1` で有効）。
+テキスト生成も画像と同じ 1 日 10,000 neurons を食うので、黙って有効にすると
+「企画は出たが画が作れない」に化けうるため。以前は有効にしても存在しない
+モデル ID 1 本を指していて 404 で終わっていたが、そこは直してある。
 CF は画像生成と同じ 1 日 10,000 neurons を食うので、あくまで最後の砦。
 
 ### 画像モデルの階梯
@@ -264,7 +272,6 @@ bun run video:render    # → out/final.mp4, out/voice.wav, out/subtitles.ass
 bun run video:qa        # → out/qa.json (不合格なら終了コード 1)
 bun run video:publish   # → GitHub Release (draft)
 ```
-
 各スクリプトは単体で実行可能。前段の `out/` ファイルが必要。ffmpeg / ffprobe と日本語フォント (`fonts-noto-cjk`) が要る。
 
 > ffmpeg は ubuntu-24.04 のランナーイメージから外されているので、ワークフローで `apt-get install ffmpeg` している。ubuntu-22.04 時代のプリインストール前提ではもう動かない。
@@ -300,12 +307,41 @@ error が 1 件でもあれば終了コード 1 を返し、ワークフロー�
 
 警告は公開を止めないが `out/qa.json` に残り、publish.mjs が Linear のコメントに載せる。
 
+### seed 多様性の評価（オフライン）
+
+蒸留モデルで起きる seed 崩壊を、生成済みフレームから確認する。seed ごとにディレクトリを分けて置き、32x32 の色ヒストグラムから seed 間の平均類似度と共分散の固有値集中度を出す。
+
+```bash
+bun run video:diversity out/diversity
+# out/diversity/<seed>/<frame>.{jpg,jpeg,png,webp}
+```
+ネットワーク・GPU・外部APIは使わない（画像の縮小にローカルの ffmpeg だけ使う）。崩壊の疑いがあるときは `warn` と終了コード 1 を返す。しきい値は初期値なので、実際の生成物に合わせて調整する。
+
+## 企画ファイルから下書き動画を作る（Linear不要）
+
+`infocollect`の`creative-brief` JSONを手元に保存し、`brief.goal`と`brief.audience`を埋めてから実行する。出典URLはHTTPSで指定する。**この経路は非公開です**。`out/`は実行前に空にしておく（既存ファイルがあればコマンドが停止する）。
+
+```bash
+bun run video:plan:brief brief.json  # out/plan.json。OpenRouterまたはCloudflareのテキストモデルを使う
+bun run video:images                 # 画像生成にはCloudflareの認証情報が必要
+bun run video:tts
+bun run video:render                 # out/final.mp4
+```
+### PCに負荷をかけずGitHub Actionsで作る
+
+レビューした`creative-brief` JSONをこの公開リポジトリの`briefs/名前.json`としてコミットし、Actionsの**VAIZ Brief Draft → Run workflow**で`brief_path`にそのパスを入れる。画像生成・音声合成・ffmpegはGitHubのランナーで動き、結果は実行ページの`brief-draft-*` Artifactから取得する。このワークフローはReleaseの作成、Linearへの送信、SNS公開を行わない。
+
+初回の動作確認には同梱の`briefs/example.json`を`brief_path`に指定できる。実際の企画では別名のファイルを追加する。
+
+`briefs/`のファイルは公開されるため、個人情報や秘密値は入れない。OpenRouterとCloudflareのキーはリポジトリのActions Secretsから読む。書き出した直後のInfoCollect JSONは`goal`と`audience`が空なので、編集してから実行する。
+
+`video:publish`はLinear Issueがない下書きには使えない。完成した`out/final.mp4`を確認してから、別途公開方法を決める。モデル生成前にJSON形式・目的・対象視聴者を検証し、出典URLを`plan.json`に残す。既存の定時実行・Linear経路はそのまま使える。
+
 ## テスト
 
 ```bash
 bun test
 ```
-
 Bun 内蔵のテストランナーを使うので **追加依存はゼロ**。対象は純粋関数だけで、
 Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 そのため CI は Secret なしで数秒で完走する。
@@ -438,7 +474,7 @@ BudouX は Google の軽量な分割器で、辞書を持たず（学習済み�
 
 ### なぜ Kokoro を使っていないか
 
-Kokoro v0.19 は英語専用モデルで、日本語の音素化ができない。voice に `ja-JP-*` を渡しても必ず失敗するため、実質 edge-tts フォールバックしか動いていなかった。日本語対応の Kokoro v1.0 は misaki[ja] (fugashi / unidic / pyopenjtalk) が必要で、CI で毎回 300MB 超を入れることになる。「完全無料 + CI で軽い」という前提では edge-tts が正解なので、Kokoro とそのモデルキャッシュは外した。
+Kokoro v0.19 は英語専用モデルで、日本語の音素化ができない。voice に `ja-JP-*` を渡しても必ず失敗するため、実質 edge-tts フォールバックしか動いていなかった。日本語対応の Kokoro v1.0 は misaki[ja] (fugashi / unidic / pyopenjtalk) が必要で、CI で毎回 300MB 超を入れることになる。「無償枠を前提 + CI で軽い」という前提では edge-tts が正解なので、Kokoro とそのモデルキャッシュは外した。
 
 戻したくなった場合は `scripts/video/tts_helper.py` の `synthesize()` だけ差し替えればよい（`--text` / `--output` を受けて WAV を書き、秒数を stdout に出す、という契約は変わらない）。
 
@@ -455,3 +491,16 @@ Release は `draft: true` で作るため、コメントに載る Download URL �
 ## ライセンス
 
 [MIT](LICENSE) — 全文はリポジトリ直下の `LICENSE` を参照。
+
+<!-- ecosystem:begin -->
+
+## つながり
+
+gentaron のリポジトリ群のうち **発信パイプライン** の一つ。無償枠を利用する動画生成ループ。企画 → 画像 → 音声 → 動画。
+
+- **受け取る**: [infocollect](https://github.com/gentaron/technical-source-index)（記事・ナレッジベース）、[genesisvault](https://github.com/gentaron/genesisvault)（記事）、[Gentarog](https://github.com/gentaron/astro-personal-blog)（記事）、[Mathematical-Physics-Lab-](https://github.com/gentaron/mathematical-physics-records)（研究ノート）、[QAIZ](https://github.com/gentaron/QAIZ)（相場の地形）
+- **同じ島**: [IDEAZ](https://github.com/gentaron/IDEAZ)、[SAIZ](https://github.com/gentaron/SAIZ)、[genimage](https://github.com/gentaron/headline-image-composer)、[seo](https://github.com/gentaron/seo)
+
+全体の地図 → [ecosystem](https://github.com/gentaron/technical-source-index/blob/HEAD/ecosystem/README.md)
+
+<!-- ecosystem:end -->
