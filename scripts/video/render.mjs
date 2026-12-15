@@ -4,6 +4,7 @@
  * 1 本の ffmpeg filter_complex で全部を組み、エンコードは 1 回だけ行う。
  *
  *   画像 N 枚 ─ zoompan (Ken Burns) ─┐
+ *   (あれば) AI クリップ ─ 補間+拡大 ─┤  ← シーンごとにどちらか一方
  *                                    ├─ xfade 連鎖 ─ ASS 焼き込み ─┐
  *   画像の向き (manifest) ───────────┘                             ├─ H.264
  *   ナレーション voice.wav ─ loudnorm (2 パス) ─ リミッタ ─────────┘
@@ -14,12 +15,14 @@
  *   out/plan.json
  *   out/img/{0..N}.{jpg|png|webp}, out/img/manifest.json (任意)
  *   out/audio/{0..N}.wav, out/timing.json
+ *   out/clips/manifest.json + out/clips/{i}.mp4 (任意。motion.mjs が作った AI 動画)
  *   assets/bgm/* (任意。置いてあれば BGM として敷く)
  * 出力: out/final.mp4, out/voice.wav, out/subtitles.ass
  *
  * 環境変数:
  *   VAIZ_BGM=off          BGM を使わない（既定は assets/bgm があれば使う）
  *   VAIZ_CRF              既定 20
+ *   VAIZ_MOTION_INTERP    mci（既定・動き補償補間）/ blend / none
  */
 
 import fs from 'node:fs/promises';
@@ -45,7 +48,9 @@ import {
   sceneVideoChain,
   finalVideoFilter,
   W,
+  sceneClipChain,
 } from './lib/ffgraph.mjs';
+import { retimePlan } from './lib/i2v.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.join(__dirname, '..', '..');
@@ -54,7 +59,12 @@ const IMG_DIR = path.join(OUT_DIR, 'img');
 const AUDIO_DIR = path.join(OUT_DIR, 'audio');
 const BGM_DIR = path.join(ROOT_DIR, 'assets', 'bgm');
 
+const CLIP_DIR = path.join(OUT_DIR, 'clips');
+
 const CRF = process.env.VAIZ_CRF || '20';
+const INTERP = /** @type {'mci' | 'blend' | 'none'} */ (
+  ['mci', 'blend', 'none'].includes(process.env.VAIZ_MOTION_INTERP || '') ? process.env.VAIZ_MOTION_INTERP : 'mci'
+);
 
 // ═══════════════════════════════════════════════════════════════
 // ffmpeg ヘルパー — execFileSync でシェルを経由しない
@@ -141,6 +151,31 @@ async function resolveVertical(count) {
   return vertical;
 }
 
+/**
+ * motion.mjs が作ったクリップ。シーン番号 → {file, width, height, duration}。
+ * manifest が無い・壊れている・ファイルが無いシーンは、黙って静止画に戻す
+ * （この段は «品質を上げる» ためのもので、«失敗させる» 理由にはしない）。
+ *
+ * @returns {Promise<Map<number, { file: string, width: number, height: number, duration: number, provider: string }>>}
+ */
+async function loadClips() {
+  const clips = new Map();
+  let manifest;
+  try {
+    manifest = JSON.parse(await fs.readFile(path.join(CLIP_DIR, 'manifest.json'), 'utf-8'));
+  } catch {
+    return clips;
+  }
+  for (const s of manifest.scenes || []) {
+    if (!s?.file) continue;
+    const file = path.join(OUT_DIR, s.file);
+    if (!file.startsWith(CLIP_DIR + path.sep) || !existsSync(file) || statSync(file).size === 0) continue;
+    if (!(s.duration > 0 && s.width > 0 && s.height > 0)) continue;
+    clips.set(s.index, { file, width: s.width, height: s.height, duration: s.duration, provider: s.provider });
+  }
+  return clips;
+}
+
 /** assets/bgm に置かれた音楽ファイル（最初の 1 つ）を探す */
 function findBgm() {
   if (process.env.VAIZ_BGM === 'off') return null;
@@ -205,7 +240,7 @@ function measureLoudness(voicePath) {
 // ═══════════════════════════════════════════════════════════════
 // パス 3 — 唯一のエンコード
 // ═══════════════════════════════════════════════════════════════
-async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmPath }) {
+async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmPath, clips }) {
   const finalPath = path.join(OUT_DIR, 'final.mp4');
   const assName = 'subtitles.ass'; // cwd が OUT_DIR なのでパスのエスケープが要らない
 
@@ -217,7 +252,7 @@ async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmP
 
   const n = timeline.scenes.length;
   const inputs = [];
-  for (let i = 0; i < n; i++) inputs.push('-i', findImage(i));
+  for (let i = 0; i < n; i++) inputs.push('-i', clips.has(i) ? clips.get(i).file : findImage(i));
   inputs.push('-i', voicePath);
   const voiceInput = n;
   let bgmInput = null;
@@ -228,6 +263,24 @@ async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmP
 
   const chains = [];
   timeline.scenes.forEach((s, i) => {
+    const clip = clips.get(i);
+    if (clip) {
+      const { stretch, hold } = retimePlan(clip.duration, s.clipDur);
+      const ratio = clip.width / clip.height;
+      chains.push(
+        ...sceneClipChain({
+          index: i,
+          input: i,
+          need: s.clipDur,
+          stretch,
+          hold,
+          // 9:16 から 5% 以内なら全面に敷く（480x832 は 0.577 で 2.6% ずれ）
+          vertical: Math.abs(ratio - W / H) / (W / H) < 0.05,
+          interp: INTERP,
+        }),
+      );
+      return;
+    }
     chains.push(
       ...sceneVideoChain({
         index: i,
@@ -321,10 +374,15 @@ async function main() {
   const timeline = buildTimeline(timing);
   const vertical = await resolveVertical(timeline.scenes.length);
   const bgmPath = findBgm();
+  const clips = await loadClips();
 
   console.log(`Timeline: ${timeline.scenes.length} scenes, ${timeline.total.toFixed(2)}s total`);
   console.log(`Framing : ${vertical ? 'full-bleed (native vertical)' : 'blurred pad'}`);
   console.log(`BGM     : ${bgmPath ? path.basename(bgmPath) : 'none (narration only)'}`);
+  console.log(
+    `Motion  : ${clips.size}/${timeline.scenes.length} scenes are AI video` +
+      (clips.size ? ` (${[...new Set([...clips.values()].map((c) => c.provider))].join(', ')}; interp ${INTERP})` : ' (all Ken Burns)'),
+  );
 
   console.log('\nRendering narration track...');
   const voicePath = renderVoice(timeline);
@@ -338,6 +396,7 @@ async function main() {
     voicePath,
     measured,
     bgmPath,
+    clips,
   });
 
   const info = ffprobeJson(finalPath);
@@ -372,4 +431,4 @@ if (import.meta.main) {
   });
 }
 
-export { findBgm, findImage, renderVoice, resolveVertical };
+export { findBgm, findImage, loadClips, renderVoice, resolveVertical };

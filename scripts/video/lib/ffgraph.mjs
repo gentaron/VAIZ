@@ -172,6 +172,78 @@ export function sceneVideoChain({ index: i, frames, vertical }) {
 }
 
 /**
+ * AI 動画クリップ（motion.mjs が作った out/clips/{i}.mp4）の 1 シーン分。
+ *
+ * 画像のチェーン（sceneVideoChain）と同じ «出口» に揃えるのが仕事:
+ *   1080x1920 / 30fps / yuv420p / SAR 1 / AVTB、そして «値はフルレンジ»。
+ *
+ * ■ 尺
+ *   モデルは 1 本 5 秒前後しか作れず、シーンは 6〜8 秒ある。
+ *   retimePlan（lib/i2v.mjs）の stretch だけ遅くし、足りない分は最後のコマで止める。
+ *   16fps の素材を遅くして 30fps に上げるとカクつくので、
+ *   minterpolate（動き補償の補間）で中間フレームを作る。
+ *   CPU で 480x832 / 8 秒 ≒ 25 秒（実測）。拡大の «前» に置くのは、
+ *   1080x1920 で補間すると 9 倍遅くなるから。
+ *
+ * ■ 色の範囲
+ *   finalVideoFilter は «シーンを出た値はフルレンジ» の前提で一度だけ圧縮する
+ *   （画像の経路では zoompan がフルレンジへ戻すため）。H.264 のクリップは
+ *   リミテッドなので、拡大と同時に in_range=tv:out_range=pc で広げて前提に合わせる。
+ *   実測: 素材 YLOW=41 YHIGH=210 → このチェーン + xfade + finalVideoFilter → 41 / 210（一致）。
+ *
+ * ■ 縦でないクリップ（正方形の画から作った場合）
+ *   画像と同じく、ぼかした自分を背景に敷いて中央に置く。
+ *
+ * @param {{
+ *   index: number,       // シーン番号（出力ラベル [v{index}]）
+ *   input: number,       // ffmpeg の入力番号
+ *   need: number,        // シーンの尺（秒）
+ *   stretch: number,     // retimePlan の結果
+ *   hold: number,
+ *   vertical: boolean,
+ *   interp?: 'mci' | 'blend' | 'none',
+ * }} o
+ * @returns {string[]}
+ */
+export function sceneClipChain({ index: i, input, need, stretch, hold, vertical, interp = 'mci' }) {
+  const rate =
+    interp === 'mci'
+      ? `minterpolate=fps=${FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`
+      : interp === 'blend'
+        ? `framerate=fps=${FPS}`
+        : `fps=${FPS}`;
+  const time =
+    `setpts=PTS-STARTPTS` +
+    (stretch !== 1 ? `,setpts=${stretch.toFixed(4)}*PTS` : '') +
+    `,${rate}` +
+    (hold > 0 ? `,tpad=stop_mode=clone:stop_duration=${hold.toFixed(3)}` : '') +
+    // 少しでも短いと xfade の相手がいなくなるので、念のため 1 秒伸ばしてから切る
+    `,tpad=stop_mode=clone:stop_duration=1,trim=duration=${need.toFixed(3)},setpts=PTS-STARTPTS`;
+  const widen = `flags=lanczos:in_range=tv:out_range=pc`;
+  // 拡大で甘くなった輪郭を少しだけ締める（ハローが出ない強さ）
+  const sharpen = `unsharp=5:5:0.5:5:5:0`;
+  // setrange=unknown が肝。値はフルレンジにしたまま «旗» だけ落とし、
+  // zoompan を出た画像のシーンと同じ状態にする。旗が pc のままだと、xfade が
+  // 隣の画像シーン（旗なし）と揃えようとして自前で変換を挟み、クリップ側だけ
+  // 二重に圧縮される（実測 41/210 → 51/196。旗を落とすと 41/210 のまま）。
+  const normalize = `format=yuv420p,setsar=1,settb=AVTB,setrange=unknown`;
+
+  if (vertical) {
+    return [
+      `[${input}:v]${time},scale=${W}:${H}:force_original_aspect_ratio=increase:${widen},` +
+        `crop=${W}:${H},${sharpen},${normalize}[v${i}]`,
+    ];
+  }
+  return [
+    `[${input}:v]${time},scale=iw:ih:${widen},split=2[cbg${i}][cfg${i}]`,
+    `[cbg${i}]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,` +
+      `gblur=sigma=10,eq=brightness=-0.06:saturation=0.82,scale=${W}:${H},setsar=1[cbgv${i}]`,
+    `[cfg${i}]scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,${sharpen},setsar=1[cfgv${i}]`,
+    `[cbgv${i}][cfgv${i}]overlay=(W-w)/2:(H-h)/2,${normalize}[v${i}]`,
+  ];
+}
+
+/**
  * グラフの最後の一区切り。字幕を焼き、色の«範囲»と«座標»を確定させる。
  *
  * 範囲の変換をここ一箇所でやる理由（out/img/0.jpg で実測した）:

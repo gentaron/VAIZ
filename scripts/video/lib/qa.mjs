@@ -300,6 +300,43 @@ export function evalRational(r) {
 }
 
 /**
+ * 画が «本当に動いた» シーンの数（out/clips/manifest.json）。
+ *
+ * ここは公開を止めない（warn だけ）。動画化は品質を上げる段で、
+ * ZeroGPU の枠が尽きた日に Ken Burns だけの 1 本になるのは «想定内の劣化»。
+ * ただ、それが続いているなら人が気づけるように、Linear のコメントに残す。
+ *
+ * @param {any} manifest motion.mjs の manifest（無ければ null）
+ * @param {number} total シーン数
+ * @returns {{ animated: number, total: number, providers: string[], findings: Finding[] }}
+ */
+export function summarizeMotion(manifest, total) {
+  if (!manifest || !Array.isArray(manifest.scenes)) {
+    return { animated: 0, total, providers: [], findings: [] };
+  }
+  const done = manifest.scenes.filter((s) => s && typeof s.file === 'string');
+  const providers = [...new Set(done.map((s) => String(s.provider)))];
+  /** @type {Finding[]} */
+  const findings = [];
+  const configured = Array.isArray(manifest.providers) && manifest.providers.length > 0;
+  if (configured && done.length === 0) {
+    const reasons = [...new Set(manifest.scenes.map((s) => s?.reason).filter(Boolean))].slice(0, 2);
+    findings.push({
+      level: 'warn',
+      check: 'motion',
+      detail: `AI 動画化できたシーンが 0 本（全シーン Ken Burns）${reasons.length ? ` — ${reasons.join(' / ').slice(0, 200)}` : ''}`,
+    });
+  } else if (configured && done.length < total) {
+    findings.push({
+      level: 'warn',
+      check: 'motion',
+      detail: `${done.length}/${total} シーンだけ AI 動画（残りは Ken Burns。無料枠か時間の上限）`,
+    });
+  }
+  return { animated: done.length, total, providers, findings };
+}
+
+/**
  * 判定の一覧を人が読める形にする。
  * @param {Finding[]} findings
  */

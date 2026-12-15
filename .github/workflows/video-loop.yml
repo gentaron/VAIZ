@@ -42,7 +42,9 @@ jobs:
     # ubuntu-latest を入れる（Settings → Secrets and variables → Actions →
     # Variables）。
     runs-on: ${{ vars.VAIZ_RUNNER || 'self-hosted' }}
-    timeout-minutes: 30
+    # 30 → 60 分。画を動かす段（ZeroGPU の待ち行列 + 生成）が最大 25 分
+    # （VAIZ_MOTION_BUDGET_SEC）を使い、フレーム補間でレンダリングも数分伸びる。
+    timeout-minutes: 60
     steps:
       # ── Checkout ─────────────────────────────────────────
       # clean: true（既定）が `git clean -ffdx` を走らせる。セルフホストでは
@@ -150,12 +152,34 @@ jobs:
           TTS_PROXY: ${{ vars.TTS_PROXY }}
         run: bun run video:tts
 
+      # ── Motion（静止画 → AI 動画クリップ）─────────────────
+      # 無料だけで画を «本当に» 動かす。自前 GPU（VAIZ_I2V_URL）→ Hugging Face
+      # ZeroGPU の Wan 2.2 → LTX-2.5 の順に試し、無料枠が尽きたシーンや
+      # 全部ダメなシーンは render が Ken Burns に戻す。この段は落ちない
+      # （落ちるのは plan / timing / 画像が無いときだけ）。
+      - name: Animate scenes (image-to-video)
+        if: steps.plan.outputs.found == 'true'
+        env:
+          # Hugging Face の無料アカウントの Read トークン。無いと匿名枠（ごく小さい）
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          # 'off' で全シーン Ken Burns（以前と同じ動画）
+          VAIZ_I2V_PROVIDERS: ${{ vars.VAIZ_I2V_PROVIDERS || 'local,wan22,ltx25' }}
+          # box に GPU があり scripts/video/i2v_server.py を立てたときだけ
+          VAIZ_I2V_URL: ${{ vars.VAIZ_I2V_URL }}
+          VAIZ_I2V_WAN_SPACE: ${{ vars.VAIZ_I2V_WAN_SPACE }}
+          VAIZ_I2V_LTX_SPACE: ${{ vars.VAIZ_I2V_LTX_SPACE }}
+          VAIZ_MOTION_MAX_SCENES: ${{ vars.VAIZ_MOTION_MAX_SCENES }}
+          VAIZ_MOTION_BUDGET_SEC: ${{ vars.VAIZ_MOTION_BUDGET_SEC || '1500' }}
+        run: bun run video:motion
+
       # ── Render ────────────────────────────────────────────
       - name: Render final video
         if: steps.plan.outputs.found == 'true'
         env:
           # 既定 20。上げるとファイルが小さくなる代わりに画が粗くなる。
           VAIZ_CRF: ${{ vars.VAIZ_CRF || '20' }}
+          # AI クリップを 30fps に上げる方法。mci（動き補償）が最も滑らかで最も重い
+          VAIZ_MOTION_INTERP: ${{ vars.VAIZ_MOTION_INTERP || 'mci' }}
         run: bun run video:render
 
       # ── 品質ゲート ────────────────────────────────────────

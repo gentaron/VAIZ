@@ -23,7 +23,7 @@ concurrency:
 jobs:
   draft:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -66,6 +66,12 @@ jobs:
           TTS_VOICE: ${{ vars.TTS_VOICE || 'ja-JP-NanamiNeural' }}
           TTS_RATE: ${{ vars.TTS_RATE || '+0%' }}
         run: bun run video:tts
+      - name: Animate scenes (image-to-video)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          VAIZ_I2V_PROVIDERS: ${{ vars.VAIZ_I2V_PROVIDERS || 'local,wan22,ltx25' }}
+          VAIZ_I2V_URL: ${{ vars.VAIZ_I2V_URL }}
+        run: bun run video:motion
       - name: Render video
         run: bun run video:render
       - name: Validate offline final-video contract

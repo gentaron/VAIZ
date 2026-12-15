@@ -21,7 +21,9 @@ Linear Issue (agent-ready, Todo)
   │  out/img/{0..N}.jpg + out/img/manifest.json
   ▼ tts.mjs — edge-tts で日本語音声生成
   │  out/audio/{0..N}.wav + out/timing.json
-  ▼ render.mjs — ffmpeg 1 パスで合成（Ken Burns, xfade, 字幕カード, ラウドネス正規化）
+  ▼ motion.mjs — 画を AI 動画クリップにする（自前 GPU → HF ZeroGPU の Wan 2.2 / LTX-2.5）
+  │  out/clips/{i}.mp4 + out/clips/manifest.json（動かせなかったシーンは Ken Burns へ）
+  ▼ render.mjs — ffmpeg 1 パスで合成（AI クリップ or Ken Burns, xfade, 字幕カード, ラウドネス正規化）
   │  out/final.mp4, out/voice.wav, out/subtitles.ass
   ▼ qa.mjs — 出来上がりを測って公開可否を判定（不合格なら ここで止まる）
   │  out/qa.json
@@ -36,6 +38,7 @@ ffmpeg も API も触らないので、テストが実物を必要としない�
 | `text.mjs` | 日本語の分割（BudouX）・字幕カード・モーラによる尺推定 |
 | `style.mjs` | スタイルバイブルと決定論的なシード（7 枚の画を 1 本に揃える） |
 | `cf-image.mjs` | 画像モデルの階梯とニューロン見積り |
+| `i2v.mjs` | 画を動かすプロバイダの階梯・無料枠の使い順・尺合わせ・失敗の分類 |
 | `ffgraph.mjs` | 映像のフィルタグラフと ASS 字幕 |
 | `audio.mjs` | ナレーションの整音・ラウドネス正規化・BGM のダッキング |
 | `qa.mjs` | 品質ゲートの判定基準 |
@@ -87,7 +90,9 @@ content-type が二重に飛ぶため、`Headers` で正規化している。
 | `out/img/{i}.jpg` | JPEG / PNG / WebP (任意サイズ) | images.mjs | render.mjs |
 | `out/img/manifest.json` | JSON `{model, style, seed, vertical, width, height, neurons}` | images.mjs | render.mjs, publish.mjs |
 | `out/audio/{i}.wav` | WAV PCM 24kHz mono | tts.mjs | render.mjs |
-| `out/timing.json` | JSON `[{index, file, duration}]` | tts.mjs | render.mjs, qa.mjs |
+| `out/timing.json` | JSON `[{index, file, duration}]` | tts.mjs | motion.mjs, render.mjs, qa.mjs |
+| `out/clips/{i}.mp4` | 任意の動画（縦でも正方形でも、fps 不問） | motion.mjs | render.mjs |
+| `out/clips/manifest.json` | JSON `{providers, scenes:[{index, file, provider, model, width, height, duration, fps} \| {index, fallback, reason}]}` | motion.mjs | render.mjs, qa.mjs |
 | `out/voice.wav` | WAV PCM 48kHz mono（整音済みナレーション） | render.mjs | qa.mjs |
 | `out/subtitles.ass` | ASS 字幕 | render.mjs | qa.mjs |
 | `out/final.mp4` | H.264 High / yuv420p / 1080x1920 / 30fps / bt709 | render.mjs | qa.mjs, publish.mjs |
@@ -109,6 +114,7 @@ content-type が二重に飛ぶため、`Headers` で正規化している。
     {
       "narration": "日本語のナレーションテキスト",
       "image_prompt": "English prompt for image generation",
+      "motion_prompt": "What moves in that image (任意)",
       "seconds": 7
     }
   ],
@@ -146,6 +152,7 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `OPENROUTER_API_KEY` | 無料モデルで動画プラン生成 | https://openrouter.ai/keys |
 | `CF_ACCOUNT_ID` | Cloudflare Workers AI で画像生成 | Cloudflare Dashboard > Workers & Pages |
 | `CF_API_TOKEN` | 同上 | Cloudflare Dashboard > My Profile > API Tokens |
+| `HF_TOKEN` | 画を動かす（ZeroGPU の無料枠）。任意だが無いと匿名枠でほぼ動かない | https://huggingface.co/settings/tokens （Read 権限で足りる。無料アカウント可） |
 
 `GITHUB_TOKEN` は Actions が自動で渡すので設定不要。
 
@@ -166,6 +173,12 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `VAIZ_BGM` | (なし) | `off` で `assets/bgm/` を無視する |
 | `VAIZ_MORA_PER_SEC` | `6.85` | 発話速度。声や `TTS_RATE` を変えたら測り直す |
 | `VAIZ_RUNNER` | `self-hosted` | `runs-on` のラベル。GitHub-hosted に戻すなら `ubuntu-latest` |
+| `VAIZ_I2V_PROVIDERS` | `local,wan22,ltx25` | 画を動かすプロバイダの順。`off` で全シーン Ken Burns（以前の動画） |
+| `VAIZ_I2V_URL` | (なし) | 自前 GPU の `i2v_server.py`。入れると `local` が最優先になる |
+| `VAIZ_I2V_WAN_SPACE` / `VAIZ_I2V_LTX_SPACE` | 公式 Space | ZeroGPU Space の差し替え（同じ引数の複製 Space に向けるとき） |
+| `VAIZ_MOTION_MAX_SCENES` | 全部 | 動かす最大シーン数（フック → 着地 → 中盤の順） |
+| `VAIZ_MOTION_BUDGET_SEC` | `1500` | 画を動かす段に使ってよい秒数 |
+| `VAIZ_MOTION_INTERP` | `mci` | AI クリップを 30fps に上げる方法（`mci` 動き補償 / `blend` / `none`） |
 
 ### モデルの選び方
 
@@ -245,6 +258,34 @@ docs 検索 API も空を返す）。そこで **推測したフィールド名�
 negative / positive の両方で指定している。AI 画像の文字は必ず崩れるし、
 字幕と UI が乗る帯は絵の側で空けておく必要がある。
 
+### 画を動かす（image-to-video, 無料のみ）
+
+静止画 + Ken Burns は、どこまで整えても «スライドショー» に見える。
+`motion.mjs` は各シーンの画を動画モデルに渡し、湯気が立つ・波が寄せる・
+人が振り向く、といった «画そのものの動き» を作る。有料 API は使わない。
+
+| 順 | プロバイダ | 中身 | 画 | 無料の上限 |
+|----|-----------|------|----|-----------|
+| 1 | `local` | 自前 GPU の `scripts/video/i2v_server.py`（Wan2.2 TI2V-5B） | 704x1280 / 24fps | 無制限（VRAM 24GB、`--offload` で 16GB） |
+| 2 | `wan22` | HF ZeroGPU [`zerogpu-aoti/wan2-2-fp8da-aoti-faster`](https://huggingface.co/spaces/zerogpu-aoti/wan2-2-fp8da-aoti-faster)（Wan 2.2 14B I2V + Lightning） | 480x832 / 16fps | HF 無料アカウントの GPU 枠。5 秒 1 本で ~50 秒 |
+| 3 | `ltx25` | HF ZeroGPU [`Lightricks/LTX-2.5`](https://huggingface.co/spaces/Lightricks/LTX-2.5)（公式, distilled 22B） | 832x1472 / 24fps | 同じ枠を wan22 の約 3 倍食う |
+
+- **無料枠の使い順** — ZeroGPU の枠は 1 日数分しかなく、7 シーン全部を動かせない日がある。
+  離脱を決める場所から使う: 冒頭（フック）→ 最後（着地）→ 中盤を頭から。
+  枠切れ（`quota`）を受けたら HF の Space は全部その日は諦め、残りは Ken Burns。
+- **呼ぶ前に契約を確かめる** — Space の `app.py` が引数を変えたら、`/gradio_api/info` の
+  引数の数で気づいて «呼ばずに» 次へ（枠を 1 秒も使わない）。Space は環境変数で差し替えられる。
+- **尺合わせ** — モデルは 1 本 5 秒前後、シーンは 6〜8 秒。最大 1.6 倍まで遅くし、
+  `minterpolate`（動き補償）で 30fps の中間フレームを作り、それでも足りなければ最後のコマで止める。
+- **色の範囲** — クリップはリミテッド、画像の経路はフルレンジの値で xfade に入る。
+  クリップ側で値をフルレンジに広げ、範囲の «旗» だけ落として揃える（旗を残すと xfade が
+  自前で変換を挟み、クリップだけ二重に圧縮される。実測 41/210 → 51/196）。
+- **落ちない** — どのプロバイダも使えないシーンは `manifest.json` に理由付きで `fallback` と書かれ、
+  render.mjs が Ken Burns で動かす。品質ゲートは «何本動いたか» を warn として Linear に残す。
+
+`motion_prompt` はプランナーが書く «その画の中で何が動くか»（任意）。無ければ `image_prompt` から作る。
+カメラの動き（寄り・引き・横移動・手持ち）はシーンごとに交互に足す。
+
 ### 音
 
 ナレーションは放送の順序どおりに処理する。
@@ -268,6 +309,7 @@ bun install
 bun run video:plan      # → out/claim.json, out/plan.json
 bun run video:images    # → out/img/
 bun run video:tts       # → out/audio/ + out/timing.json
+bun run video:motion    # → out/clips/（任意。HF_TOKEN か VAIZ_I2V_URL があると画が動く）
 bun run video:render    # → out/final.mp4, out/voice.wav, out/subtitles.ass
 bun run video:qa        # → out/qa.json (不合格なら終了コード 1)
 bun run video:publish   # → GitHub Release (draft)
@@ -356,6 +398,7 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 | `lib/ffgraph.mjs` | タイムライン計算 (0.3s の無音余白 / 0.35s の xfade)、xfade の offset が clipStart と一致すること、縦画と正方画でフィルタが分岐すること、ASS の時刻書式と `{}` `\` の無害化、字幕の安全域、Ken Burns のズーム式 |
 | `lib/audio.mjs` | 遅延量と `normalize=0`、loudnorm の測定値パース（無音の `-inf` を渡さない）、BGM のダッキングと音量差 |
 | `lib/qa.mjs` | «通すべきものを通し、止めるべきものを止める» 両方向 |
+| `lib/i2v.mjs` / `gradio-client.mjs` | 無料枠の使い順、尺合わせ（遅くする・止める）、各 Space の引数の並び、SSE の読み方、失敗の分類（quota / transient / broken / scene）。Gradio は偽の Space をローカルに立てて通しで叩く（外には出ない） |
 | `plan.mjs` | `PlanSchema` の境界 (シーン 6〜8、総尺 35〜80s、1 シーン 3〜15s)、JSON 抽出、モデル死活判定、無料モデルの選別（音楽モデルを落とすこと）と並び順 |
 | `publish.mjs` | GitHub API ヘッダの固定 (API バージョンの暗黙アップグレード防止) |
 

@@ -31,6 +31,7 @@ import {
   formatReport,
   parseBlackdetect,
   parseVolumedetect,
+  summarizeMotion,
 } from './lib/qa.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -116,6 +117,17 @@ async function main() {
   if (ass) findings.push(...checkCaptions(ass));
   else findings.push({ level: 'warn', check: 'captions', detail: 'subtitles.ass が無い' });
 
+  // 画が本当に動いたか（公開は止めない。lib/qa.mjs の summarizeMotion）
+  const clipManifest = await readIfExists(path.join(OUT_DIR, 'clips', 'manifest.json'));
+  let motion = summarizeMotion(null, 0);
+  try {
+    const sceneCount = JSON.parse((await readIfExists(path.join(OUT_DIR, 'timing.json'))) || '[]').length;
+    motion = summarizeMotion(clipManifest ? JSON.parse(clipManifest) : null, sceneCount);
+  } catch {
+    findings.push({ level: 'warn', check: 'motion', detail: 'clips/manifest.json が読めない' });
+  }
+  findings.push(...motion.findings);
+
   // ファイルサイズ — Linear への添付と Release のアップロードが通る範囲か
   if (sizeMb > 95) {
     findings.push({
@@ -134,6 +146,10 @@ async function main() {
   console.log(`  loudness   : ${loud ? `${Number(loud.input_i).toFixed(1)} LUFS` : 'n/a'}`);
   console.log(`  peak       : ${maxVolume === null ? 'n/a' : `${maxVolume} dB`}`);
   console.log(`  black      : ${black.toFixed(2)}s`);
+  console.log(
+    `  motion     : ${motion.animated}/${motion.total} scenes AI video` +
+      (motion.providers.length ? ` (${motion.providers.join(', ')})` : ''),
+  );
   console.log('\n--- Findings ---');
   console.log(report.text);
 
@@ -154,6 +170,7 @@ async function main() {
           lufs: loud ? Number(loud.input_i) : null,
           maxVolumeDb: maxVolume,
           blackSeconds: black,
+          motion: { animated: motion.animated, total: motion.total, providers: motion.providers },
         },
         checkedAt: new Date().toISOString(),
       },

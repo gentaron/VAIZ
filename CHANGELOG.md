@@ -9,6 +9,35 @@
 
 ## [Unreleased]
 
+### Added — 画を «本当に» 動かす（image-to-video, 無料のみ）
+
+静止画 + Ken Burns の «スライドショー» から、画そのものが動く動画へ。
+有料 API は使わず、上から順に試して、ダメなシーンは従来どおり Ken Burns に落ちる。
+
+- **`scripts/video/motion.mjs`**（tts と render の間）— 各シーンの画を動画モデルに渡す。
+  プロバイダの階梯は `local`（自前 GPU の `i2v_server.py`, Wan2.2 TI2V-5B, 704x1280/24fps）
+  → `wan22`（HF ZeroGPU, Wan 2.2 14B I2V + Lightning）→ `ltx25`（HF ZeroGPU, Lightricks 公式 LTX-2.5）。
+  ZeroGPU は HF の無料アカウントの GPU 枠で動く（`HF_TOKEN`）。
+- **無料枠の使い順** — フック → 着地 → 中盤。枠切れを受けたら HF の Space はその日は止め、
+  残りは Ken Burns。2 回続けて失敗したプロバイダも見切る。時間の上限は `VAIZ_MOTION_BUDGET_SEC`。
+- **呼ぶ前に契約を確かめる** — `/gradio_api/info` で引数の数まで照合し、Space 側の変更で
+  «枠だけ使って失敗» しないようにした。
+- **`scripts/video/gradio-client.mjs`** — `@gradio/client` を入れず、HTTP 4 本（info / upload /
+  call / SSE）で呼ぶ最小クライアント。依存は増えていない。
+- **render.mjs** — シーンごとに AI クリップか静止画かを選ぶ。クリップは最大 1.6 倍まで遅くし、
+  `minterpolate` で 30fps に補間し、足りない尾は最後のコマで止める（`lib/i2v.mjs` の `retimePlan`）。
+  エンコードは従来どおり 1 回だけ。
+- **plan.mjs** — シーンに `motion_prompt`（その画の中で何が動くか）を足した。Zod では任意なので、
+  古い plan.json も守れなかったモデルの出力もそのまま通る。
+- **qa.mjs** — 何シーン動いたかを計測に入れ、一部 / 0 本のときは warn（公開は止めない）。
+- **`scripts/video/i2v_server.py`** — box に GPU があるときの自前推論サーバ。既定で 127.0.0.1 にだけ bind。
+- ワークフローの `timeout-minutes` を 30 → 60。
+
+- **色の範囲を xfade の前で揃える** — クリップのチェーンを «フルレンジの旗» 付きのまま
+  xfade に入れると、旗の無い画像シーンと揃えるための自動変換が挟まり、クリップだけ
+  二度圧縮される（開発中に実測 YLOW/YHIGH 41/210 → 51/196）。チェーンの出口で
+  `setrange=unknown` にして画像シーンと同じ状態にしている（41/210 のまま）。
+
 ### Changed — セルフホストランナーへ移した
 
 - **`runs-on` を `${{ vars.VAIZ_RUNNER || 'self-hosted' }}` にした。** private
