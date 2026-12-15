@@ -1,0 +1,46 @@
+version: 2.1
+parameters:
+  daily:
+    type: boolean
+    default: false
+  provider:
+    type: enum
+    enum: [circleci, instabox]
+    default: circleci
+executors:
+  linux:
+    docker:
+      - image: cimg/node:22.16
+    resource_class: medium
+jobs:
+  verify:
+    executor: linux
+    steps:
+      - checkout
+      - run: |
+          npm install --prefix /tmp/ci-bun "$(node -p "require('./package.json').packageManager")"
+          export PATH="/tmp/ci-bun/node_modules/.bin:$PATH"
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+  daily:
+    executor: linux
+    steps:
+      - checkout
+      - run:
+          command: timeout 35m bash scripts/run-daily.sh << pipeline.parameters.provider >>
+          no_output_timeout: 36m
+workflows:
+  checks:
+    unless: << pipeline.parameters.daily >>
+    jobs:
+      - verify
+  production:
+    when: << pipeline.parameters.daily >>
+    jobs:
+      - daily:
+          context: vaiz-daily
+          serial-group: << pipeline.project.slug >>/daily
+          filters:
+            branches:
+              only: main

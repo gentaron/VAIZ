@@ -6,6 +6,21 @@
 
 Linear から企画を自動で取得し、テキスト→画像→音声→動画を経て GitHub Release に公開するパイプライン。追加課金 API は一切使わない。
 
+## 日次処理を CircleCI と InstaBox で切り替える
+
+Linear の企画を1件取得して画像、音声、動画を作る。企画がなければ終了する。validate と qa が両方成功した場合だけ GitHub の下書きリリースを作り、Linear を更新する。
+
+1. [CircleCI](https://circleci.com/pricing/) で gentaron/VAIZ を接続する。通常の push では秘密情報を使わず検証する。日次処理には組織の context `vaiz-daily` を作り、このプロジェクトの保護済み main にアクセスを限定する。制限できない場合は鍵を登録しない。
+2. VAIZ_RELEASE_TOKEN、LINEAR_API_KEY、OPENROUTER_API_KEY、CF_ACCOUNT_ID、CF_API_TOKEN。必要に応じて LINEAR_TEAM_KEY、TTS_VOICE を設定する。GitHub 用トークンはこのリポジトリの Contents 読み書きだけを許可した期限付きのものを使う。GitHub Secrets は自動では引き継がれない。
+3. main に [Schedule Trigger](https://circleci.com/docs/guides/orchestrate/schedule-triggers/) を毎日 UTC 13時頃（GenesisVault の投稿後）に1件作る。パラメーターは boolean の `daily=true` と enum の `provider=circleci`。InstaBox に移すときは同じスケジュールを `provider=instabox` に変更し、context に `INSTABOX_API_KEY` を追加する。両方のスケジュールを並行登録しない。
+4. CircleCI の接続を確認後、GitHub のリポジトリ変数 `CIRCLECI_PRIMARY=true` で日次処理と通常テストの重複起動を止める。手動実行は残る。戻す場合は CircleCI のスケジュールを止めてから変数を削除する。
+
+[InstaBox](https://instabox.sh/docs/ssh.md) では専用の一時マシンに最新 main を直接取得する。処理終了時に削除し、呼び出し元が落ちても作成から35分で削除される。無料プランで実行し、追加購入を無効にする。CircleCI から呼ぶと完了待ちにも CircleCI の時間を使う。
+
+**CircleCI の枠が尽きた場合**は、他の実行が停止済みであることを確認し、信頼できる端末の最新 main で、上記の鍵を環境変数に設定して `bash scripts/run-daily.sh instabox` を実行する。Node.js、npm、SSH が必要。GitHub Actions も CircleCI も経由しない。実行途中の失敗では自動で別環境に再送しない。
+
+Linear の企画取得後に失敗した場合は該当 Issue と下書きリリースを確認する。CircleCI の実行は同じプロジェクト内で直列化される。手動の SSH 実行とは排他されない。
+
 ## アーキテクチャ
 
 ```
