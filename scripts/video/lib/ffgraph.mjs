@@ -277,15 +277,39 @@ export function sceneClipChain({ index: i, input, need, stretch, hold, vertical,
  *  - setparams は色«空間»の方。無印のままだと再生側が BT.601 と BT.709 を
  *    取り違える。範囲とは別の話なので、まとめてここで宣言する。
  *
+ * 仕上げ（finish, 既定で入る）は字幕の «前» に掛ける。字幕の縁にまで
+ * 粒子やビネットが乗ると、文字が汚れて見えるため。中身は 3 つ:
+ *   - deband: AI 画像の空やボケのグラデーションに出る階段（バンディング）を均す
+ *   - vignette: 周辺をわずかに落とし、目線を中央の被写体と字幕へ寄せる
+ *   - noise (輝度のみ・時間方向): ごく薄いフィルム粒子。静止画の Ken Burns と
+ *     AI 動画クリップの «質感の差» を揃え、配信側の再圧縮でのバンディングも防ぐ
+ *
  * @param {string} assName 字幕ファイル名（ffmpeg の cwd からの相対）
+ * @param {{ finish?: boolean, grain?: number }} [opts]
  * @returns {string} チェーン本体（前後のラベルは呼び出し側が付ける）
  */
-export function finalVideoFilter(assName) {
+export function finalVideoFilter(assName, { finish = false, grain = 4 } = {}) {
   return (
+    (finish ? finishFilter(grain) + ',' : '') +
     `ass=${assName},` +
     `format=yuv420p,setrange=pc,scale=in_range=pc:out_range=tv,setrange=tv,` +
     `setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`
   );
+}
+
+/**
+ * 仕上げのフィルタ列（finalVideoFilter の説明を参照）。
+ * grain は 0 で粒子を入れない。強すぎると 12Mbps の上限でブロックが出るので 0..10 に丸める。
+ * @param {number} grain
+ */
+export function finishFilter(grain = 4) {
+  const g = Math.max(0, Math.min(10, Math.round(grain)));
+  const parts = [
+    'deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1',
+    'vignette=angle=0.42',
+  ];
+  if (g > 0) parts.push(`noise=c0s=${g}:c0f=t+u`);
+  return parts.join(',');
 }
 
 /**

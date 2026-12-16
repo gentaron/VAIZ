@@ -147,14 +147,27 @@ export function loudnormFilter(measured) {
  * ナレーションが鳴っている間は BGM が下がり、間では戻る。
  * これをやらないと «音楽の上で喋っている» ではなく «音楽と喋りが喧嘩している» になる。
  *
- * @param {{ voiceInput: number, bgmInput?: number | null, measured: ReturnType<typeof parseLoudnorm>, bgmGainDb?: number }} opts
+ * 効果音（sfxInput）は «沈めない» 別の床として足す。繋ぎ目の «シュッ» は
+ * ナレーションが続いていても聞こえてほしいので、サイドチェインを通さない。
+ *
+ * @param {{ voiceInput: number, bgmInput?: number | null, sfxInput?: number | null, measured: ReturnType<typeof parseLoudnorm>, bgmGainDb?: number, sfxGainDb?: number }} opts
  * @returns {{ chains: string[], label: string }}
  */
-export function finalAudioGraph({ voiceInput, bgmInput = null, measured, bgmGainDb = -22 }) {
+export function finalAudioGraph({
+  voiceInput,
+  bgmInput = null,
+  sfxInput = null,
+  measured,
+  bgmGainDb = -22,
+  sfxGainDb = -16,
+}) {
   const chains = [];
   const norm = loudnormFilter(measured);
+  const tail =
+    `alimiter=limit=0.94:level=disabled,aresample=48000,` +
+    `aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`;
 
-  if (bgmInput === null) {
+  if (bgmInput === null && sfxInput === null) {
     chains.push(
       `[${voiceInput}:a]${norm},alimiter=limit=0.94:level=disabled,` +
         `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`,
@@ -162,21 +175,33 @@ export function finalAudioGraph({ voiceInput, bgmInput = null, measured, bgmGain
     return { chains, label: '[aout]' };
   }
 
-  // ナレーションは 2 系統に分ける。片方は本線、片方はサイドチェインの鍵。
-  chains.push(`[${voiceInput}:a]${norm},asplit=2[vmain][vkey]`);
+  const beds = ['[vmain]'];
+  if (bgmInput !== null) {
+    // ナレーションは 2 系統に分ける。片方は本線、片方はサイドチェインの鍵。
+    chains.push(`[${voiceInput}:a]${norm},asplit=2[vmain][vkey]`);
+    chains.push(
+      `[${bgmInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+        // 動画より音楽が短ければ繰り返し、長ければ後で切る
+        `aloop=loop=-1:size=2147483647,volume=${bgmGainDb}dB[bgmraw]`,
+    );
+    chains.push(
+      `[bgmraw][vkey]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=350:` +
+        `makeup=1[bgmduck]`,
+    );
+    beds.push('[bgmduck]');
+  } else {
+    chains.push(`[${voiceInput}:a]${norm},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[vmain]`);
+  }
+  if (sfxInput !== null) {
+    chains.push(
+      `[${sfxInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+        `volume=${sfxGainDb}dB[sfx]`,
+    );
+    beds.push('[sfx]');
+  }
   chains.push(
-    `[${bgmInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-      // 動画より音楽が短ければ繰り返し、長ければ後で切る
-      `aloop=loop=-1:size=2147483647,volume=${bgmGainDb}dB[bgmraw]`,
-  );
-  chains.push(
-    `[bgmraw][vkey]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=350:` +
-      `makeup=1[bgmduck]`,
-  );
-  chains.push(
-    `[vmain][bgmduck]amix=inputs=2:normalize=0:duration=first:dropout_transition=0,` +
-      `alimiter=limit=0.94:level=disabled,aresample=48000,` +
-      `aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`,
+    `${beds.join('')}amix=inputs=${beds.length}:normalize=0:duration=first:dropout_transition=0,` +
+      tail,
   );
 
   return { chains, label: '[aout]' };

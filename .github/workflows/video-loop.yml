@@ -180,6 +180,13 @@ jobs:
           VAIZ_CRF: ${{ vars.VAIZ_CRF || '20' }}
           # AI クリップを 30fps に上げる方法。mci（動き補償）が最も滑らかで最も重い
           VAIZ_MOTION_INTERP: ${{ vars.VAIZ_MOTION_INTERP || 'mci' }}
+          # 仕上げ（deband・ビネット・粒子）と x264 の速さ。off / 0..10 / slow 等
+          VAIZ_FINISH: ${{ vars.VAIZ_FINISH || 'on' }}
+          VAIZ_GRAIN: ${{ vars.VAIZ_GRAIN || '4' }}
+          VAIZ_X264_PRESET: ${{ vars.VAIZ_X264_PRESET || 'slow' }}
+          # 合成の劇伴と効果音。既定は入れない（人が一度聞いて良ければ on）
+          VAIZ_SCORE: ${{ vars.VAIZ_SCORE || 'off' }}
+          VAIZ_SFX: ${{ vars.VAIZ_SFX || 'off' }}
         run: bun run video:render
 
       # ── 品質ゲート ────────────────────────────────────────

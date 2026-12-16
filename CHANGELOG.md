@@ -9,6 +9,18 @@
 
 ## [Unreleased]
 
+### Added — 仕上げの層（画・音・エンコード）
+
+- **主役の 1 枚** — フック（シーン 0）だけを `flux-2-klein-9b` で描く（約 1,542 neurons）。
+  残りは従来どおり `flux-2-klein-4b`。7 シーンで約 3,420 neurons、無料枠の 1/3。
+  9B が断ればその 1 枚は 4B に戻る。`VAIZ_HERO_IMAGE=0` で止まる。
+- **仕上げ** — 字幕を焼く前に deband・ビネット・輝度だけのフィルム粒子（既定 on, `VAIZ_FINISH`,
+  `VAIZ_GRAIN`）。x264 を `medium` → `slow` + `aq-mode=3` に（`VAIZ_X264_PRESET`）。
+- **合成の劇伴と効果音**（`lib/score.mjs`, 既定 off）— `VAIZ_SCORE=on` で画のスタイルに合わせた
+  劇伴を、`VAIZ_SFX=on` で冒頭の一撃と繋ぎ目の «シュッ» を、外部サービス無しで合成する。
+  効果音はサイドチェインを通さない別の床として混ぜる（`finalAudioGraph` の `sfxInput`）。
+  既定 off は `assets/bgm/README.md` の «聞かずに賭けない» 判断を守るため。
+
 ### Added — 画を «本当に» 動かす（image-to-video, 無料のみ）
 
 静止画 + Ken Burns の «スライドショー» から、画そのものが動く動画へ。

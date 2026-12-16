@@ -3,6 +3,9 @@ import { describe, expect, test } from 'bun:test';
 import {
   decodeImageJson,
   extensionFor,
+  HERO_MODEL,
+  klein9bNeurons,
+  useHero,
   IMAGE_MODELS,
   isRetryable,
   modelLadder,
@@ -195,5 +198,42 @@ describe('decodeImageJson', () => {
   test('画像が無ければ落ちる（空ファイルを書かない）', () => {
     expect(() => decodeImageJson({ result: {} })).toThrow(/Unexpected response/);
     expect(() => decodeImageJson({ image: '' })).toThrow(/Unexpected response/);
+  });
+});
+
+describe('主役の 1 枚（フックだけ FLUX.2 klein 9B）', () => {
+  const ladder = modelLadder({ scenes: 7, budget: 8000, pin: '', tryNative: true });
+
+  test('9B の課金式: 1MP 以下は 1363.64、1080x1920 は約 1542', () => {
+    expect(klein9bNeurons(1024, 1024)).toBe(1364);
+    expect(klein9bNeurons(512, 512)).toBe(1364);
+    expect(klein9bNeurons(1080, 1920)).toBe(Math.ceil(1363.64 + 181.82 * ((1080 * 1920) / 1048576 - 1)));
+    expect(HERO_MODEL.neurons).toBe(klein9bNeurons(1080, 1920));
+  });
+
+  test('主役は 4B と同じ縦解像度（全面敷きの判定が揃う）', () => {
+    expect(HERO_MODEL.vertical).toBe(true);
+    expect(HERO_MODEL.width).toBe(ladder[0].width);
+    expect(HERO_MODEL.height).toBe(ladder[0].height);
+  });
+
+  test('予算に入れば使う', () => {
+    expect(useHero({ scenes: 7, ladder, budget: 8000, pin: '', enabled: true })).toBe(true);
+  });
+
+  test('予算に入らなければ使わない', () => {
+    const need = HERO_MODEL.neurons + ladder[0].neurons * 6;
+    expect(useHero({ scenes: 7, ladder, budget: need - 1, pin: '', enabled: true })).toBe(false);
+    expect(useHero({ scenes: 7, ladder, budget: need, pin: '', enabled: true })).toBe(true);
+  });
+
+  test('人間がモデルを固定していれば使わない / VAIZ_HERO_IMAGE=0 で止まる', () => {
+    expect(useHero({ scenes: 7, ladder, budget: 8000, pin: 'flux-1-schnell', enabled: true })).toBe(false);
+    expect(useHero({ scenes: 7, ladder, budget: 8000, pin: '', enabled: false })).toBe(false);
+  });
+
+  test('階梯の先頭が正方形（schnell）なら使わない（画の大きさが混ざる）', () => {
+    const square = IMAGE_MODELS.filter((m) => !m.vertical);
+    expect(useHero({ scenes: 7, ladder: square, budget: 8000, pin: '', enabled: true })).toBe(false);
   });
 });

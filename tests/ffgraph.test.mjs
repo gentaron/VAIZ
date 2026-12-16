@@ -13,6 +13,7 @@ import {
   MIN_CARD_SECONDS,
   sceneVideoChain,
   finalVideoFilter,
+  finishFilter,
   SUB_MARGIN_V,
   XFADE_DUR,
 } from '../scripts/video/lib/ffgraph.mjs';
@@ -382,5 +383,36 @@ describe('字幕の安全域', () => {
       expect(lines.length).toBeLessThanOrEqual(MAX_CAPTION_LINES);
       for (const line of lines) expect(textWidth(line)).toBeLessThanOrEqual(MAX_LINE_WIDTH);
     }
+  });
+});
+
+describe('finishFilter / finalVideoFilter の仕上げ', () => {
+  test('既定では仕上げを入れない（従来のチェーンのまま）', () => {
+    expect(finalVideoFilter('subtitles.ass').startsWith('ass=')).toBe(true);
+  });
+
+  test('仕上げは字幕の «前» に掛かる（文字に粒子やビネットが乗らない）', () => {
+    const f = finalVideoFilter('subtitles.ass', { finish: true });
+    const ass = f.indexOf('ass=');
+    for (const name of ['deband=', 'vignette=', 'noise=']) {
+      expect(f.indexOf(name)).toBeGreaterThanOrEqual(0);
+      expect(f.indexOf(name)).toBeLessThan(ass);
+    }
+  });
+
+  test('粒子は輝度だけ・時間方向（色ノイズにしない）', () => {
+    expect(finishFilter(4)).toContain('noise=c0s=4:c0f=t+u');
+    expect(finishFilter(4)).not.toContain('allf');
+  });
+
+  test('粒子 0 なら noise を入れない。強すぎる値は 10 に丸める', () => {
+    expect(finishFilter(0)).not.toContain('noise');
+    expect(finishFilter(99)).toContain('c0s=10');
+    expect(finishFilter(-3)).not.toContain('noise');
+  });
+
+  test('仕上げのあとも範囲と色空間の確定は最後に来る', () => {
+    const f = finalVideoFilter('subtitles.ass', { finish: true });
+    expect(f.endsWith('colorspace=bt709')).toBe(true);
   });
 });

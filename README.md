@@ -170,7 +170,13 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `VAIZ_TRY_NATIVE_VERTICAL` | `1` | `0` で未検証の縦生成モデルを試さない |
 | `VAIZ_IMAGE_NEURONS` | `8000` | 画像に使ってよい 1 日のニューロン上限 |
 | `VAIZ_CRF` | `20` | H.264 の品質。上げるとファイルが小さく・粗くなる |
-| `VAIZ_BGM` | (なし) | `off` で `assets/bgm/` を無視する |
+| `VAIZ_BGM` | (なし) | `off` で `assets/bgm/` を無視する（合成の劇伴も入れない） |
+| `VAIZ_SCORE` | `off` | `on` で、`assets/bgm/` が空のとき劇伴をその場で合成して敷く |
+| `VAIZ_SFX` | `off` | `on` で、冒頭の一撃と繋ぎ目ごとの «シュッ» を薄く足す（沈めない） |
+| `VAIZ_HERO_IMAGE` | `1` | `0` でフックの 1 枚を FLUX.2 klein 9B にしない |
+| `VAIZ_FINISH` | `on` | `off` で仕上げ（deband・ビネット・フィルム粒子）を掛けない |
+| `VAIZ_GRAIN` | `4` | フィルム粒子の強さ（0..10, 0 で無し） |
+| `VAIZ_X264_PRESET` | `slow` | x264 の速さ。遅いほど同じビットレートで画が良い（`medium` で約 2 倍速） |
 | `VAIZ_MORA_PER_SEC` | `6.85` | 発話速度。声や `TTS_RATE` を変えたら測り直す |
 | `VAIZ_RUNNER` | `self-hosted` | `runs-on` のラベル。GitHub-hosted に戻すなら `ubuntu-latest` |
 | `VAIZ_I2V_PROVIDERS` | `local,wan22,ltx25` | 画を動かすプロバイダの順。`off` で全シーン Ken Burns（以前の動画） |
@@ -226,10 +232,16 @@ neurons）に収まるかで決まる。
 | モデル | 1080x1920 1 枚 | 7 枚 | 判定 |
 |--------|---------------|------|------|
 | `flux-2-klein-4b` | 約 313 | 約 2,200 | 収まる（第一候補） |
-| `flux-2-klein-9b` | 約 1,558 | 約 10,900 | わずかに超える |
+| `flux-2-klein-9b` | 約 1,542 | 約 10,800 | 全枚は超える → **フックの 1 枚だけ**に使う |
 | `leonardo/phoenix-1.0` | 約 6,610 | — | 論外 |
 | `leonardo/lucid-origin` | 約 7,680 | — | 論外（1 日 1 枚） |
 | `flux-1-schnell` (1024 正方) | 約 96 | 約 672 | 下限として常用 |
+
+**主役の 1 枚。** 視聴維持を決めるのは最初の 1〜2 秒なので、フック（シーン 0）だけを
+`flux-2-klein-9b` で描く。7 シーンなら 1,542 + 313 x 6 = 約 3,420 neurons で、
+全部 4B の約 1.6 倍だが無料枠の 1/3 に収まる。9B が 400 などで断れば、その 1 枚は
+黙って 4B に戻る（動画は止まらない）。`CF_IMAGE_MODEL` で固定したとき、
+階梯の先頭が正方形の schnell に落ちたとき、`VAIZ_HERO_IMAGE=0` のときは使わない。
 
 `flux-1-schnell` の入力スキーマは `{prompt, steps}` **だけ**で、width も height も
 seed も negative_prompt も無い（2026-12 時点の公開スキーマで確認）。
@@ -301,6 +313,29 @@ TikTok / Reels / Shorts はいずれも -14 LUFS 前後に正規化して再生�
 BGM は既定で入れていない。`assets/bgm/` に音楽ファイルを 1 つ置けば、
 ナレーションを鍵にしたサイドチェインで沈めながら自動で敷く（理由は
 `assets/bgm/README.md`）。
+
+素材を置かずに音を足す手段も 2 つ持っている（どちらも既定は off、外部サービス無し・決定論的）:
+
+- **`VAIZ_SCORE=on` — 合成の劇伴**（`lib/score.mjs`）。画のスタイルごとに調・旋法・テンポ・
+  明るさを決め（夜景はエオリアンで暗く、図形は長調で速く、水墨は 5 音音階で疎に）、
+  帯域制限ノコギリ波 2 本のデチューンのパッド + サブベース + 爪弾き + 簡易リバーブで組む。
+  最初の和音はパッドだけ（フックの言葉を邪魔しない）、最後の和音で爪弾きが抜けて終わる。
+  ナレーションの 20dB 下に敷き、喋っている間はさらに沈む。
+- **`VAIZ_SFX=on` — 効果音**。冒頭に 110→38Hz へ落ちる «ドン»、繋ぎ目ごとに帯域通過ノイズを
+  300→3200Hz へ掃く «シュッ»（頂点を xfade の真ん中に合わせ、左右に流す）。
+  BGM と違ってサイドチェインを通さないので、喋りの途中の繋ぎ目でも聞こえる。
+
+既定で off なのは、«聞かずに毎日届く音» に賭けない という判断を守るため。
+`VAIZ_SCORE=on VAIZ_SFX=on bun run video:render` で 1 本作って耳で確かめ、
+良ければ Repository variables に入れる。
+
+### 仕上げ
+
+字幕を焼く «前» に 3 つだけ掛ける（`VAIZ_FINISH=off` で外せる）:
+`deband`（AI 画像の空やボケに出る階段を均す）、`vignette`（周辺をわずかに落として
+目線を中央へ）、輝度だけの時間方向のフィルム粒子（静止画の Ken Burns と AI クリップの
+質感の差を揃え、配信側の再圧縮でのバンディングも防ぐ）。エンコードは x264 `slow` +
+`aq-mode=3`（暗部にビットを回す）。
 
 ## ローカル実行
 
@@ -398,6 +433,7 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 | `lib/ffgraph.mjs` | タイムライン計算 (0.3s の無音余白 / 0.35s の xfade)、xfade の offset が clipStart と一致すること、縦画と正方画でフィルタが分岐すること、ASS の時刻書式と `{}` `\` の無害化、字幕の安全域、Ken Burns のズーム式 |
 | `lib/audio.mjs` | 遅延量と `normalize=0`、loudnorm の測定値パース（無音の `-inf` を渡さない）、BGM のダッキングと音量差 |
 | `lib/qa.mjs` | «通すべきものを通し、止めるべきものを止める» 両方向 |
+| `lib/score.mjs` | 全スタイルに音の性格があること、和音の積み方、ピークが揃いクリップしないこと、フェード、決定論性、繋ぎ目ごとに «シュッ» があり間は静かなこと、WAV ヘッダ |
 | `lib/i2v.mjs` / `gradio-client.mjs` | 無料枠の使い順、尺合わせ（遅くする・止める）、各 Space の引数の並び、SSE の読み方、失敗の分類（quota / transient / broken / scene）。Gradio は偽の Space をローカルに立てて通しで叩く（外には出ない） |
 | `plan.mjs` | `PlanSchema` の境界 (シーン 6〜8、総尺 35〜80s、1 シーン 3〜15s)、JSON 抽出、モデル死活判定、無料モデルの選別（音楽モデルを落とすこと）と並び順 |
 | `publish.mjs` | GitHub API ヘッダの固定 (API バージョンの暗黙アップグレード防止) |

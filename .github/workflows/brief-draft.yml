@@ -73,6 +73,9 @@ jobs:
           VAIZ_I2V_URL: ${{ vars.VAIZ_I2V_URL }}
         run: bun run video:motion
       - name: Render video
+        env:
+          VAIZ_SCORE: ${{ vars.VAIZ_SCORE || 'off' }}
+          VAIZ_SFX: ${{ vars.VAIZ_SFX || 'off' }}
         run: bun run video:render
       - name: Validate offline final-video contract
         run: bun run video:validate

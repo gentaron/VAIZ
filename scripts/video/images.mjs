@@ -36,6 +36,8 @@ import {
   IMAGE_MODELS,
   isRetryable,
   modelLadder,
+  HERO_MODEL,
+  useHero,
   shouldFallBack,
 } from './lib/cf-image.mjs';
 import { buildPrompt, pickStyle } from './lib/style.mjs';
@@ -128,9 +130,49 @@ async function existingImage(i) {
 // 階梯を下りながら全シーンを生成する
 // ═══════════════════════════════════════════════════════════════
 /**
- * @param {{ scenes: Array<{ image_prompt: string }>, style: ReturnType<typeof pickStyle>, ladder: ImageModel[] }} input
+ * 主役（フック）の 1 枚を HERO_MODEL で作る。成功すればパス、だめなら null。
+ * 再試行は 429/5xx だけ。400/404 などはモデル側の形の問題なので即あきらめる。
+ * @param {number} i
+ * @param {string} scenePrompt
+ * @param {ReturnType<typeof pickStyle>} style
+ * @returns {Promise<string | null>}
  */
-async function generateAll({ scenes, style, ladder }) {
+async function tryHero(i, scenePrompt, style) {
+  const args = {
+    prompt: buildPrompt(scenePrompt, style.positive, HERO_MODEL.maxPromptChars),
+    negative: '',
+    seed: style.seed,
+  };
+  let delay = 2000;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      console.log(`  [${i}] ${HERO_MODEL.label} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
+      const buf = await generateImage(HERO_MODEL, args);
+      if (buf.length === 0) throw new Error('empty image payload');
+      const outPath = path.join(IMG_DIR, `${i}.${extensionFor(buf)}`);
+      await fs.writeFile(outPath, buf);
+      console.log(
+        `  [${i}] hero saved ${path.basename(outPath)} ` +
+          `(${(buf.length / 1024).toFixed(0)} KB, ~${HERO_MODEL.neurons} neurons)`,
+      );
+      return outPath;
+    } catch (err) {
+      if (!isRetryable(err) || attempt === MAX_ATTEMPTS) {
+        console.warn(`  [${i}] hero model unavailable (${err.message}) — using the normal ladder.`);
+        return null;
+      }
+      console.warn(`  [${i}] ${err.message} — retrying in ${delay}ms`);
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 2, MAX_BACKOFF_MS);
+    }
+  }
+  return null;
+}
+
+/**
+ * @param {{ scenes: Array<{ image_prompt: string }>, style: ReturnType<typeof pickStyle>, ladder: ImageModel[], hero?: boolean }} input
+ */
+async function generateAll({ scenes, style, ladder, hero = false }) {
   await fs.mkdir(IMG_DIR, { recursive: true });
 
   /** 階梯の現在位置。400/404 を食らったら進める（この実行中は戻らない） */
@@ -156,6 +198,18 @@ async function generateAll({ scenes, style, ladder }) {
 
     let delay = 2000;
     let saved = null;
+    /** @type {ImageModel | null} この 1 枚を作ったモデル（主役なら HERO_MODEL） */
+    let madeBy = null;
+
+    // フックだけは主役モデルで 1 度だけ狙う。外れたら黙って通常の階梯へ戻る
+    // （«主役が撮れなかった» で動画を落とすことは無い）。
+    if (i === 0 && hero) {
+      saved = await tryHero(i, scenes[i].image_prompt, style);
+      if (saved) {
+        neurons += HERO_MODEL.neurons;
+        madeBy = HERO_MODEL;
+      }
+    }
 
     while (!saved) {
       const model = ladder[tier];
@@ -210,13 +264,14 @@ async function generateAll({ scenes, style, ladder }) {
       }
     }
 
+    const m = madeBy || ladder[tier];
     produced.push({
       index: i,
       file: path.basename(saved),
-      model: ladder[tier].id,
-      vertical: ladder[tier].vertical,
-      width: ladder[tier].width,
-      height: ladder[tier].height,
+      model: m.id,
+      vertical: m.vertical,
+      width: m.width,
+      height: m.height,
     });
   }
 
@@ -239,7 +294,9 @@ async function main() {
   console.log(`Style       : ${style.name} (seed ${style.seed})`);
   console.log(`Model ladder: ${ladder.map((m) => m.id.split('/').pop()).join(' → ')}`);
 
-  const { produced, neurons, model } = await generateAll({ scenes: plan.scenes, style, ladder });
+  const hero = useHero({ scenes: plan.scenes.length, ladder });
+  if (hero) console.log(`Hero    : scene 0 with ${HERO_MODEL.id} (~${HERO_MODEL.neurons} neurons)`);
+  const { produced, neurons, model } = await generateAll({ scenes: plan.scenes, style, ladder, hero });
 
   // render.mjs への契約。«縦で来たか» を推測させないために残す。
   const allVertical = produced.every((p) => p.vertical);
