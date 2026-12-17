@@ -181,3 +181,47 @@ describe('finalAudioGraph', () => {
     expect(finalAudioGraph({ voiceInput: 1, bgmInput: 2, measured: null }).label).toBe('[aout]');
   });
 });
+
+describe('finalAudioGraph — 効果音', () => {
+  test('効果音は沈めない（サイドチェインを通らない）で足される', () => {
+    const { chains, label } = finalAudioGraph({ voiceInput: 7, bgmInput: 8, sfxInput: 9, measured: null });
+    const joined = chains.join(';');
+    expect(joined).toContain('[9:a]');
+    expect(joined).toContain('[vmain][bgmduck][sfx]amix=inputs=3');
+    expect(joined).not.toContain('[sfx][vkey]');
+    expect(label).toBe('[aout]');
+  });
+
+  test('BGM なし・効果音ありでも 2 系統で混ぜる', () => {
+    const { chains } = finalAudioGraph({ voiceInput: 3, bgmInput: null, sfxInput: 4, measured: null });
+    const joined = chains.join(';');
+    expect(joined).not.toContain('sidechaincompress');
+    expect(joined).toContain('[vmain][sfx]amix=inputs=2');
+    expect(joined).toContain('alimiter');
+  });
+
+  test('効果音もナレーションより十分小さい', () => {
+    const { chains } = finalAudioGraph({ voiceInput: 3, bgmInput: null, sfxInput: 4, measured: null });
+    const gain = Number(/\[4:a\][^;]*volume=(-?[\d.]+)dB/.exec(chains.join(';'))[1]);
+    expect(gain).toBeLessThanOrEqual(-12);
+  });
+});
+
+describe('narrationMix の継ぎ目', () => {
+  test('クリップの頭と尻に 30ms のフェード（プチノイズ除け）', async () => {
+    const { CLIP_FADE } = await import('../scripts/video/lib/audio.mjs');
+    expect(CLIP_FADE).toBe(0.03);
+    const { chains } = narrationMix(timeline.scenes, 0);
+    timeline.scenes.forEach((s, i) => {
+      const dur = s.audioEnd - s.audioStart;
+      expect(chains[i]).toContain('afade=t=in:st=0:d=0.03');
+      expect(chains[i]).toContain(`afade=t=out:st=${(dur - 0.03).toFixed(3)}:d=0.03`);
+      expect(chains[i].indexOf('afade')).toBeLessThan(chains[i].indexOf('adelay'));
+    });
+  });
+
+  test('ごく短いクリップにはフェードを掛けない', () => {
+    const { chains } = narrationMix([{ audioStart: 1, audioEnd: 1.05 }], 0);
+    expect(chains[0]).not.toContain('afade');
+  });
+});

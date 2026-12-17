@@ -16,6 +16,7 @@
 
 import fs from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,6 +32,8 @@ import {
   formatReport,
   parseBlackdetect,
   parseVolumedetect,
+  summarizeImageChecks,
+  summarizeMotion,
 } from './lib/qa.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +62,35 @@ async function readIfExists(file) {
   try {
     return await fs.readFile(file, 'utf-8');
   } catch {
+    return null;
+  }
+}
+
+/**
+ * 検品シート: 完成動画から各シーンの中央のコマを抜いて 1 枚に並べる。
+ * timing.json の尺から «シーンの真ん中» を出す（字幕・画・粒子まで焼いた後の姿を見る）。
+ * @param {string} file
+ * @param {number} duration
+ * @returns {string | null}
+ */
+function writeContactSheet(file, duration) {
+  try {
+    const timingPath = path.join(OUT_DIR, 'timing.json');
+    const timing = JSON.parse(readFileSync(timingPath, 'utf-8'));
+    const tl = buildTimeline(timing);
+    const times = tl.scenes.map((s) => Math.min(duration - 0.05, s.clipStart + s.clipDur / 2));
+    const out = path.join(OUT_DIR, 'contact.png');
+    const cols = Math.min(4, times.length);
+    const rows = Math.ceil(times.length / cols);
+    const select = times.map((t) => `lt(prev_pts*TB\\,${t.toFixed(3)})*gte(pts*TB\\,${t.toFixed(3)})`).join('+');
+    execFileSync('ffmpeg', [
+      '-v', 'error', '-y', '-i', file,
+      '-vf', `select=${select},scale=270:-2,tile=${cols}x${rows}:padding=6:color=black`,
+      '-frames:v', '1', '-fps_mode', 'passthrough', out,
+    ]);
+    return out;
+  } catch (err) {
+    console.warn(`  contact sheet skipped: ${err.message?.split('\n')[0]}`);
     return null;
   }
 }
@@ -116,6 +148,30 @@ async function main() {
   if (ass) findings.push(...checkCaptions(ass));
   else findings.push({ level: 'warn', check: 'captions', detail: 'subtitles.ass が無い' });
 
+  // 画が本当に動いたか（公開は止めない。lib/qa.mjs の summarizeMotion）
+  const clipManifest = await readIfExists(path.join(OUT_DIR, 'clips', 'manifest.json'));
+  let motion = summarizeMotion(null, 0);
+  try {
+    const sceneCount = JSON.parse((await readIfExists(path.join(OUT_DIR, 'timing.json'))) || '[]').length;
+    motion = summarizeMotion(clipManifest ? JSON.parse(clipManifest) : null, sceneCount);
+  } catch {
+    findings.push({ level: 'warn', check: 'motion', detail: 'clips/manifest.json が読めない' });
+  }
+  findings.push(...motion.findings);
+
+  // 画の検品（images.mjs が視覚モデルで見た結果）
+  let imageCheck = summarizeImageChecks(null);
+  try {
+    const m = await readIfExists(path.join(OUT_DIR, 'img', 'manifest.json'));
+    imageCheck = summarizeImageChecks(m ? JSON.parse(m) : null);
+  } catch {
+    /* manifest が壊れていても動画の検査は続ける */
+  }
+  findings.push(...imageCheck.findings);
+
+  // 人が 1 枚で見渡せる «検品シート»（各シーンの中央のコマ）。失敗しても QA は止めない
+  const contact = writeContactSheet(FINAL, duration);
+
   // ファイルサイズ — Linear への添付と Release のアップロードが通る範囲か
   if (sizeMb > 95) {
     findings.push({
@@ -134,6 +190,14 @@ async function main() {
   console.log(`  loudness   : ${loud ? `${Number(loud.input_i).toFixed(1)} LUFS` : 'n/a'}`);
   console.log(`  peak       : ${maxVolume === null ? 'n/a' : `${maxVolume} dB`}`);
   console.log(`  black      : ${black.toFixed(2)}s`);
+  console.log(
+    `  motion     : ${motion.animated}/${motion.total} scenes AI video` +
+      (motion.providers.length ? ` (${motion.providers.join(', ')})` : ''),
+  );
+  console.log(
+    `  images     : ${imageCheck.checked} checked, ${imageCheck.repaired} repainted, ${imageCheck.flagged} flagged`,
+  );
+  if (contact) console.log(`  contact    : ${path.relative(process.cwd(), contact)}`);
   console.log('\n--- Findings ---');
   console.log(report.text);
 
@@ -154,6 +218,8 @@ async function main() {
           lufs: loud ? Number(loud.input_i) : null,
           maxVolumeDb: maxVolume,
           blackSeconds: black,
+          motion: { animated: motion.animated, total: motion.total, providers: motion.providers },
+          images: { checked: imageCheck.checked, repaired: imageCheck.repaired, flagged: imageCheck.flagged },
         },
         checkedAt: new Date().toISOString(),
       },

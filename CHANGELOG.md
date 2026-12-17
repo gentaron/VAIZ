@@ -9,6 +9,68 @@
 
 ## [Unreleased]
 
+### Added — 実測で合わせる・機械に見せる（動画系 OSS の研究から）
+
+note の連載（ゆいまる）で紹介された ffmpeg-skill / video-use / claude-video / Pixelle-Video を読み、
+無料・無人で効くところを移した（README «研究ノートから取り込んだもの»）。
+
+- **カラオケ字幕を実測の発話時刻で** — `tts_helper.py` が edge-tts の WordBoundary を
+  `out/audio/{i}.words.json` に書き、`timing.json` に `words` を足す（任意項目, 既存の読み手は壊れない）。
+  `alignCardsToWords` が字幕カードの切り替えと語ごとの `\kf` を合わせる。合わないシーンは従来の推定。
+  `VAIZ_KARAOKE=off` で塗りだけ止まる。
+- **ナレーションの継ぎ目に 30ms のフェード**（`CLIP_FADE`）。
+- **生成画の視覚検品と描き直し**（`lib/vision-check.mjs`）— Workers AI の `llama-3.2-11b-vision-instruct`
+  で文字・透かし・破綻・点数を見て、落ちた画だけ別シード・回避語付きで 1 回描き直し、良い方を残す。
+  `VAIZ_IMAGE_CHECK=0` で止まる。結果は `manifest.json` の `images[].check`。
+- **Irodori-TTS v5（opt-in）** — `VAIZ_TTS_ENGINE=irodori` で、演技タグ付きの日本語音声を
+  公式デモ Space（HF ZeroGPU 無料枠）から。シーン 0 の声を以降のシーンの参照にして声を揃える。
+  1 シーンでも失敗したら全シーン edge-tts で読み直す。`gradio-client.mjs` に `downloadFile`。
+- **QA** — 検品で問題が残った画を warn に、`out/contact.png`（シーンごとの中央コマ）を出力。
+  字幕幅の検査は ASS のタグ（`{\kf..}` など）を数えない。
+
+下流リポジトリ: なし（`timing.json` / `manifest.json` は項目を足しただけ）。
+
+### Added — 仕上げの層（画・音・エンコード）
+
+- **主役の 1 枚** — フック（シーン 0）だけを `flux-2-klein-9b` で描く（約 1,542 neurons）。
+  残りは従来どおり `flux-2-klein-4b`。7 シーンで約 3,420 neurons、無料枠の 1/3。
+  9B が断ればその 1 枚は 4B に戻る。`VAIZ_HERO_IMAGE=0` で止まる。
+- **仕上げ** — 字幕を焼く前に deband・ビネット・輝度だけのフィルム粒子（既定 on, `VAIZ_FINISH`,
+  `VAIZ_GRAIN`）。x264 を `medium` → `slow` + `aq-mode=3` に（`VAIZ_X264_PRESET`）。
+- **合成の劇伴と効果音**（`lib/score.mjs`, 既定 off）— `VAIZ_SCORE=on` で画のスタイルに合わせた
+  劇伴を、`VAIZ_SFX=on` で冒頭の一撃と繋ぎ目の «シュッ» を、外部サービス無しで合成する。
+  効果音はサイドチェインを通さない別の床として混ぜる（`finalAudioGraph` の `sfxInput`）。
+  既定 off は `assets/bgm/README.md` の «聞かずに賭けない» 判断を守るため。
+
+### Added — 画を «本当に» 動かす（image-to-video, 無料のみ）
+
+静止画 + Ken Burns の «スライドショー» から、画そのものが動く動画へ。
+有料 API は使わず、上から順に試して、ダメなシーンは従来どおり Ken Burns に落ちる。
+
+- **`scripts/video/motion.mjs`**（tts と render の間）— 各シーンの画を動画モデルに渡す。
+  プロバイダの階梯は `local`（自前 GPU の `i2v_server.py`, Wan2.2 TI2V-5B, 704x1280/24fps）
+  → `wan22`（HF ZeroGPU, Wan 2.2 14B I2V + Lightning）→ `ltx25`（HF ZeroGPU, Lightricks 公式 LTX-2.5）。
+  ZeroGPU は HF の無料アカウントの GPU 枠で動く（`HF_TOKEN`）。
+- **無料枠の使い順** — フック → 着地 → 中盤。枠切れを受けたら HF の Space はその日は止め、
+  残りは Ken Burns。2 回続けて失敗したプロバイダも見切る。時間の上限は `VAIZ_MOTION_BUDGET_SEC`。
+- **呼ぶ前に契約を確かめる** — `/gradio_api/info` で引数の数まで照合し、Space 側の変更で
+  «枠だけ使って失敗» しないようにした。
+- **`scripts/video/gradio-client.mjs`** — `@gradio/client` を入れず、HTTP 4 本（info / upload /
+  call / SSE）で呼ぶ最小クライアント。依存は増えていない。
+- **render.mjs** — シーンごとに AI クリップか静止画かを選ぶ。クリップは最大 1.6 倍まで遅くし、
+  `minterpolate` で 30fps に補間し、足りない尾は最後のコマで止める（`lib/i2v.mjs` の `retimePlan`）。
+  エンコードは従来どおり 1 回だけ。
+- **plan.mjs** — シーンに `motion_prompt`（その画の中で何が動くか）を足した。Zod では任意なので、
+  古い plan.json も守れなかったモデルの出力もそのまま通る。
+- **qa.mjs** — 何シーン動いたかを計測に入れ、一部 / 0 本のときは warn（公開は止めない）。
+- **`scripts/video/i2v_server.py`** — box に GPU があるときの自前推論サーバ。既定で 127.0.0.1 にだけ bind。
+- ワークフローの `timeout-minutes` を 30 → 60。
+
+- **色の範囲を xfade の前で揃える** — クリップのチェーンを «フルレンジの旗» 付きのまま
+  xfade に入れると、旗の無い画像シーンと揃えるための自動変換が挟まり、クリップだけ
+  二度圧縮される（開発中に実測 YLOW/YHIGH 41/210 → 51/196）。チェーンの出口で
+  `setrange=unknown` にして画像シーンと同じ状態にしている（41/210 のまま）。
+
 ### Changed — セルフホストランナーへ移した
 
 - **`runs-on` を `${{ vars.VAIZ_RUNNER || 'self-hosted' }}` にした。** private

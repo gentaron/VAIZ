@@ -25,7 +25,7 @@
  * グラフを組む部分を副作用から切り離してテストできるようにしている。
  */
 
-import { distributeCards, splitCaptionCards, textWidth } from './text.mjs';
+import { alignCardsToWords, distributeCards, karaokeText, splitCaptionCards, textWidth } from './text.mjs';
 
 export const W = 1080;
 export const H = 1920;
@@ -172,6 +172,78 @@ export function sceneVideoChain({ index: i, frames, vertical }) {
 }
 
 /**
+ * AI 動画クリップ（motion.mjs が作った out/clips/{i}.mp4）の 1 シーン分。
+ *
+ * 画像のチェーン（sceneVideoChain）と同じ «出口» に揃えるのが仕事:
+ *   1080x1920 / 30fps / yuv420p / SAR 1 / AVTB、そして «値はフルレンジ»。
+ *
+ * ■ 尺
+ *   モデルは 1 本 5 秒前後しか作れず、シーンは 6〜8 秒ある。
+ *   retimePlan（lib/i2v.mjs）の stretch だけ遅くし、足りない分は最後のコマで止める。
+ *   16fps の素材を遅くして 30fps に上げるとカクつくので、
+ *   minterpolate（動き補償の補間）で中間フレームを作る。
+ *   CPU で 480x832 / 8 秒 ≒ 25 秒（実測）。拡大の «前» に置くのは、
+ *   1080x1920 で補間すると 9 倍遅くなるから。
+ *
+ * ■ 色の範囲
+ *   finalVideoFilter は «シーンを出た値はフルレンジ» の前提で一度だけ圧縮する
+ *   （画像の経路では zoompan がフルレンジへ戻すため）。H.264 のクリップは
+ *   リミテッドなので、拡大と同時に in_range=tv:out_range=pc で広げて前提に合わせる。
+ *   実測: 素材 YLOW=41 YHIGH=210 → このチェーン + xfade + finalVideoFilter → 41 / 210（一致）。
+ *
+ * ■ 縦でないクリップ（正方形の画から作った場合）
+ *   画像と同じく、ぼかした自分を背景に敷いて中央に置く。
+ *
+ * @param {{
+ *   index: number,       // シーン番号（出力ラベル [v{index}]）
+ *   input: number,       // ffmpeg の入力番号
+ *   need: number,        // シーンの尺（秒）
+ *   stretch: number,     // retimePlan の結果
+ *   hold: number,
+ *   vertical: boolean,
+ *   interp?: 'mci' | 'blend' | 'none',
+ * }} o
+ * @returns {string[]}
+ */
+export function sceneClipChain({ index: i, input, need, stretch, hold, vertical, interp = 'mci' }) {
+  const rate =
+    interp === 'mci'
+      ? `minterpolate=fps=${FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`
+      : interp === 'blend'
+        ? `framerate=fps=${FPS}`
+        : `fps=${FPS}`;
+  const time =
+    `setpts=PTS-STARTPTS` +
+    (stretch !== 1 ? `,setpts=${stretch.toFixed(4)}*PTS` : '') +
+    `,${rate}` +
+    (hold > 0 ? `,tpad=stop_mode=clone:stop_duration=${hold.toFixed(3)}` : '') +
+    // 少しでも短いと xfade の相手がいなくなるので、念のため 1 秒伸ばしてから切る
+    `,tpad=stop_mode=clone:stop_duration=1,trim=duration=${need.toFixed(3)},setpts=PTS-STARTPTS`;
+  const widen = `flags=lanczos:in_range=tv:out_range=pc`;
+  // 拡大で甘くなった輪郭を少しだけ締める（ハローが出ない強さ）
+  const sharpen = `unsharp=5:5:0.5:5:5:0`;
+  // setrange=unknown が肝。値はフルレンジにしたまま «旗» だけ落とし、
+  // zoompan を出た画像のシーンと同じ状態にする。旗が pc のままだと、xfade が
+  // 隣の画像シーン（旗なし）と揃えようとして自前で変換を挟み、クリップ側だけ
+  // 二重に圧縮される（実測 41/210 → 51/196。旗を落とすと 41/210 のまま）。
+  const normalize = `format=yuv420p,setsar=1,settb=AVTB,setrange=unknown`;
+
+  if (vertical) {
+    return [
+      `[${input}:v]${time},scale=${W}:${H}:force_original_aspect_ratio=increase:${widen},` +
+        `crop=${W}:${H},${sharpen},${normalize}[v${i}]`,
+    ];
+  }
+  return [
+    `[${input}:v]${time},scale=iw:ih:${widen},split=2[cbg${i}][cfg${i}]`,
+    `[cbg${i}]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,` +
+      `gblur=sigma=10,eq=brightness=-0.06:saturation=0.82,scale=${W}:${H},setsar=1[cbgv${i}]`,
+    `[cfg${i}]scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,${sharpen},setsar=1[cfgv${i}]`,
+    `[cbgv${i}][cfgv${i}]overlay=(W-w)/2:(H-h)/2,${normalize}[v${i}]`,
+  ];
+}
+
+/**
  * グラフの最後の一区切り。字幕を焼き、色の«範囲»と«座標»を確定させる。
  *
  * 範囲の変換をここ一箇所でやる理由（out/img/0.jpg で実測した）:
@@ -205,15 +277,39 @@ export function sceneVideoChain({ index: i, frames, vertical }) {
  *  - setparams は色«空間»の方。無印のままだと再生側が BT.601 と BT.709 を
  *    取り違える。範囲とは別の話なので、まとめてここで宣言する。
  *
+ * 仕上げ（finish, 既定で入る）は字幕の «前» に掛ける。字幕の縁にまで
+ * 粒子やビネットが乗ると、文字が汚れて見えるため。中身は 3 つ:
+ *   - deband: AI 画像の空やボケのグラデーションに出る階段（バンディング）を均す
+ *   - vignette: 周辺をわずかに落とし、目線を中央の被写体と字幕へ寄せる
+ *   - noise (輝度のみ・時間方向): ごく薄いフィルム粒子。静止画の Ken Burns と
+ *     AI 動画クリップの «質感の差» を揃え、配信側の再圧縮でのバンディングも防ぐ
+ *
  * @param {string} assName 字幕ファイル名（ffmpeg の cwd からの相対）
+ * @param {{ finish?: boolean, grain?: number }} [opts]
  * @returns {string} チェーン本体（前後のラベルは呼び出し側が付ける）
  */
-export function finalVideoFilter(assName) {
+export function finalVideoFilter(assName, { finish = false, grain = 4 } = {}) {
   return (
+    (finish ? finishFilter(grain) + ',' : '') +
     `ass=${assName},` +
     `format=yuv420p,setrange=pc,scale=in_range=pc:out_range=tv,setrange=tv,` +
     `setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`
   );
+}
+
+/**
+ * 仕上げのフィルタ列（finalVideoFilter の説明を参照）。
+ * grain は 0 で粒子を入れない。強すぎると 12Mbps の上限でブロックが出るので 0..10 に丸める。
+ * @param {number} grain
+ */
+export function finishFilter(grain = 4) {
+  const g = Math.max(0, Math.min(10, Math.round(grain)));
+  const parts = [
+    'deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1',
+    'vignette=angle=0.42',
+  ];
+  if (g > 0) parts.push(`noise=c0s=${g}:c0f=t+u`);
+  return parts.join(',');
 }
 
 /**
@@ -280,19 +376,29 @@ export function escapeAssText(text) {
  * 折り返しは BudouX の文節境界（lib/text.mjs）。文字数だけで折ると
  * 「集合的記 / 憶とは」のように語の途中で切れ、読み直しが起きる。
  *
+ * 語ごとの実測時刻（words, edge-tts の WordBoundary）があるシーンは、カードの切り替えを
+ * 実際の発話に合わせ、karaoke が真なら語ごとに金色へ塗っていく（\kf）。
+ * ゆっくり読む人も速く読む人も «今どこを喋っているか» を見失わない。
+ * 実測が無い・本文と照合できないシーンは従来のモーラ推定の配分のまま。
+ *
  * @param {{ scenes: Array<{ narration: string }> }} plan
  * @param {{ scenes: Array<{ audioStart: number, audioEnd: number }> }} timeline
+ * @param {{ words?: Array<Array<{ text: string, start: number, end: number }> | null>, karaoke?: boolean }} [opts]
  */
-export function buildASS(plan, timeline) {
+export function buildASS(plan, timeline, { words = [], karaoke = true } = {}) {
   const warnings = [];
   const events = [];
+  let aligned = 0;
 
   timeline.scenes.forEach((s, i) => {
     const narration = escapeAssText(plan.scenes[i].narration);
     const cards = splitCaptionCards(narration, MAX_LINE_WIDTH, MAX_CAPTION_LINES);
     if (cards.length === 0) return;
 
-    const timed = distributeCards(cards, s.audioStart, s.audioEnd - s.audioStart);
+    const total = s.audioEnd - s.audioStart;
+    const spoken = alignCardsToWords(cards, words[i] || [], s.audioStart, total);
+    if (spoken) aligned++;
+    const timed = spoken || distributeCards(cards, s.audioStart, total);
     for (const card of timed) {
       if (card.end - card.start < MIN_CARD_SECONDS) {
         warnings.push(
@@ -306,10 +412,21 @@ export function buildASS(plan, timeline) {
           warnings.push(`scene ${i}: 「${line}」が 1 行の幅を超える`);
         }
       }
-      events.push(
-        `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
-          `Default,,0,0,0,,${card.lines.join('\\N')}`,
-      );
+      /** @type {Array<{ text: string, start: number, end: number }> | null} */
+      const segs = 'segments' in card ? /** @type {any} */ (card).segments : null;
+      if (karaoke && segs && segs.length > 0) {
+        // 出だしだけ 92% → 100% に «ふっと» 立ち上げる（120ms）。読み始めの合図
+        events.push(
+          `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
+            `Karaoke,,0,0,0,,{\\fad(60,0)\\fscx92\\fscy92\\t(0,120,\\fscx100\\fscy100)}` +
+            karaokeText({ start: card.start, segments: segs }),
+        );
+      } else {
+        events.push(
+          `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
+            `Default,,0,0,0,,${card.lines.join('\\N')}`,
+        );
+      }
     }
   });
 
@@ -326,11 +443,15 @@ YCbCr Matrix: TV.709
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${FONT},${FONT_SIZE},&H00FFFFFF,&H000000FF,&H00141414,&H64000000,-1,0,0,0,100,100,1,0,1,5,1,2,${SUB_MARGIN_X},${SUB_MARGIN_X},${SUB_MARGIN_V},1
+Style: Karaoke,${FONT},${FONT_SIZE},${KARAOKE_SUNG},&H00FFFFFF,&H00141414,&H64000000,-1,0,0,0,100,100,1,0,1,5,1,2,${SUB_MARGIN_X},${SUB_MARGIN_X},${SUB_MARGIN_V},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${events.join('\n')}
 `;
 
-  return { text, warnings };
+  return { text, warnings, aligned };
 }
+
+/** カラオケで «喋り終えた» 語の色（ASS は &HAABBGGRR）。暖かい金色 RGB(255,216,64) */
+export const KARAOKE_SUNG = '&H0040D8FF';

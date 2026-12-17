@@ -12,6 +12,17 @@ on:
         description: 'Reviewed creative-brief JSON in briefs/ (public repository file)'
         required: true
         type: string
+      tts_engine:
+        description: 'Narration engine (irodori falls back to edge-tts on any failure)'
+        required: false
+        default: 'edge'
+        type: choice
+        options: [edge, irodori]
+      score_sfx:
+        description: 'Add the synthesized score and SFX for this run'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -23,7 +34,7 @@ concurrency:
 jobs:
   draft:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -60,16 +71,33 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          VAIZ_IMAGE_CHECK: ${{ vars.VAIZ_IMAGE_CHECK || '1' }}
         run: bun run video:images
       - name: Generate speech
         env:
           TTS_VOICE: ${{ vars.TTS_VOICE || 'ja-JP-NanamiNeural' }}
           TTS_RATE: ${{ vars.TTS_RATE || '+0%' }}
+          VAIZ_TTS_ENGINE: ${{ inputs.tts_engine || vars.VAIZ_TTS_ENGINE || 'edge' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: bun run video:tts
+      - name: Animate scenes (image-to-video)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          VAIZ_I2V_PROVIDERS: ${{ vars.VAIZ_I2V_PROVIDERS || 'local,wan22,ltx25' }}
+          VAIZ_I2V_URL: ${{ vars.VAIZ_I2V_URL }}
+        run: bun run video:motion
       - name: Render video
+        env:
+          VAIZ_SCORE: ${{ inputs.score_sfx && 'on' || vars.VAIZ_SCORE || 'off' }}
+          VAIZ_SFX: ${{ inputs.score_sfx && 'on' || vars.VAIZ_SFX || 'off' }}
+          VAIZ_KARAOKE: ${{ vars.VAIZ_KARAOKE || 'on' }}
         run: bun run video:render
       - name: Validate offline final-video contract
         run: bun run video:validate
+      - name: Quality gate (report only)
+        # 下書きなので止めはしない。判定と contact.png を Artifact に残す
+        continue-on-error: true
+        run: bun run video:qa
       - name: Save draft video and logs
         if: always()
         uses: actions/upload-artifact@v4

@@ -17,6 +17,7 @@ Usage:
 import argparse
 import json
 import os
+import asyncio
 import subprocess
 import sys
 import tempfile
@@ -61,27 +62,49 @@ def wav_duration(filepath: str) -> float:
             return 0.0
 
 
-def synthesize(text: str, voice: str, rate: str, output: str) -> bool:
+async def _stream(text: str, voice: str, rate: str, mp3_path: str) -> list:
+    """edge-tts の Python API で MP3 を書き、語ごとの境界（WordBoundary）を集める。
+
+    境界は «その語が音声のどこで発音されたか» の実測値（100ns 単位）。
+    字幕を推定（モーラ数）ではなく実際の発話に合わせるために使う。
+    """
+    import edge_tts  # 遅延 import: ensureDeps が入れる前に読み込まない
+
+    kwargs = {"rate": rate, "boundary": "WordBoundary"}
+    if TTS_PROXY:
+        kwargs["proxy"] = TTS_PROXY
+    words = []
+    comm = edge_tts.Communicate(text, voice, **kwargs)
+    with open(mp3_path, "wb") as f:
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start = chunk["offset"] / 1e7
+                words.append(
+                    {
+                        "text": chunk["text"],
+                        "start": round(start, 4),
+                        "end": round(start + chunk["duration"] / 1e7, 4),
+                    }
+                )
+    return words
+
+
+def synthesize(text: str, voice: str, rate: str, output: str, words_path: str = "") -> bool:
     """edge-tts で MP3 を作り、ffmpeg で 24kHz mono PCM WAV に変換する。
 
-    edge-tts の出力は --write-media の拡張子に関わらず MP3 なので、
-    ここで必ず本物の WAV に変換しておく (render.mjs が WAV を前提にしている)。
+    edge-tts の出力は MP3 なので、ここで必ず本物の WAV に変換しておく
+    (render.mjs が WAV を前提にしている)。MP3→WAV は先頭を削らないので、
+    語の境界の時刻は WAV の時刻としてそのまま使える。
     """
     with tempfile.TemporaryDirectory() as tmp:
         mp3_path = os.path.join(tmp, "speech.mp3")
 
-        cmd = [
-            sys.executable, "-m", "edge_tts",
-            "--text", text,
-            "--voice", voice,
-            "--rate", rate,
-            "--write-media", mp3_path,
-        ]
-        if TTS_PROXY:
-            cmd += ["--proxy", TTS_PROXY]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            log(f"  [edge-tts] exit {r.returncode}: {tail(r.stderr)}")
+        try:
+            words = asyncio.run(_stream(text, voice, rate, mp3_path))
+        except Exception as e:  # noqa: BLE001 — ネットワーク断も含めて再試行に回す
+            log(f"  [edge-tts] {type(e).__name__}: {tail(str(e))}")
             return False
         if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
             log("  [edge-tts] produced an empty file")
@@ -104,7 +127,12 @@ def synthesize(text: str, voice: str, rate: str, output: str) -> bool:
             log(f"  [ffmpeg] mp3->wav failed: {tail(conv.stderr)}")
             return False
 
-    return os.path.exists(output) and os.path.getsize(output) > 0
+    ok = os.path.exists(output) and os.path.getsize(output) > 0
+    if ok and words_path:
+        # 境界が取れなかったら空の配列を書く（字幕は推定の配分に戻る）
+        with open(words_path, "w", encoding="utf-8") as f:
+            json.dump(words, f, ensure_ascii=False)
+    return ok
 
 
 def main():
@@ -113,6 +141,7 @@ def main():
     parser.add_argument("--output", required=True, help="Output WAV path")
     parser.add_argument("--voice", default=DEFAULT_VOICE)
     parser.add_argument("--rate", default=DEFAULT_RATE)
+    parser.add_argument("--words", default="", help="語ごとの発話時刻を書き出す JSON のパス（任意）")
     args = parser.parse_args()
 
     text = " ".join(args.text.split())
@@ -123,7 +152,7 @@ def main():
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        if synthesize(text, args.voice, args.rate, args.output):
+        if synthesize(text, args.voice, args.rate, args.output, args.words):
             break
         if attempt < MAX_ATTEMPTS:
             wait = 2 ** attempt

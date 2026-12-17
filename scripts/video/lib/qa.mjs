@@ -240,7 +240,9 @@ export function checkCaptions(ass) {
     .filter((l) => l.startsWith('Dialogue:'))
     .map((l) => {
       const parts = l.split(',');
-      return { start: parseAssTime(parts[1]), end: parseAssTime(parts[2]), text: parts.slice(9).join(',') };
+      // {\kf33} などの演出タグは画面に出ない。幅・行数は «見える文字» だけで測る
+      const text = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '');
+      return { start: parseAssTime(parts[1]), end: parseAssTime(parts[2]), text };
     });
 
   if (rows.length === 0) {
@@ -297,6 +299,64 @@ export function evalRational(r) {
   if (!Number.isFinite(a)) return null;
   if (b === undefined) return a;
   return b === 0 ? null : a / b;
+}
+
+/**
+ * 画が «本当に動いた» シーンの数（out/clips/manifest.json）。
+ *
+ * ここは公開を止めない（warn だけ）。動画化は品質を上げる段で、
+ * ZeroGPU の枠が尽きた日に Ken Burns だけの 1 本になるのは «想定内の劣化»。
+ * ただ、それが続いているなら人が気づけるように、Linear のコメントに残す。
+ *
+ * @param {any} manifest motion.mjs の manifest（無ければ null）
+ * @param {number} total シーン数
+ * @returns {{ animated: number, total: number, providers: string[], findings: Finding[] }}
+ */
+export function summarizeMotion(manifest, total) {
+  if (!manifest || !Array.isArray(manifest.scenes)) {
+    return { animated: 0, total, providers: [], findings: [] };
+  }
+  const done = manifest.scenes.filter((s) => s && typeof s.file === 'string');
+  const providers = [...new Set(done.map((s) => String(s.provider)))];
+  /** @type {Finding[]} */
+  const findings = [];
+  const configured = Array.isArray(manifest.providers) && manifest.providers.length > 0;
+  if (configured && done.length === 0) {
+    const reasons = [...new Set(manifest.scenes.map((s) => s?.reason).filter(Boolean))].slice(0, 2);
+    findings.push({
+      level: 'warn',
+      check: 'motion',
+      detail: `AI 動画化できたシーンが 0 本（全シーン Ken Burns）${reasons.length ? ` — ${reasons.join(' / ').slice(0, 200)}` : ''}`,
+    });
+  } else if (configured && done.length < total) {
+    findings.push({
+      level: 'warn',
+      check: 'motion',
+      detail: `${done.length}/${total} シーンだけ AI 動画（残りは Ken Burns。無料枠か時間の上限）`,
+    });
+  }
+  return { animated: done.length, total, providers, findings };
+}
+
+/**
+ * 画の検品結果（images.mjs の reviewAndRepair が manifest に残す check）をまとめる。
+ * 描き直しても問題が残った画は warn（公開は止めない。人が見て決める）。
+ *
+ * @param {{ images?: Array<{ index: number, check?: { score: number | null, issues: string[], repaired: boolean } }> } | null} manifest
+ * @returns {{ checked: number, repaired: number, flagged: number, findings: Finding[] }}
+ */
+export function summarizeImageChecks(manifest) {
+  const images = Array.isArray(manifest?.images) ? manifest.images : [];
+  const checked = images.filter((i) => i?.check && i.check.score !== null);
+  const repaired = images.filter((i) => i?.check?.repaired).length;
+  const flagged = images.filter((i) => Array.isArray(i?.check?.issues) && i.check.issues.length > 0);
+  /** @type {Finding[]} */
+  const findings = flagged.map((i) => ({
+    level: 'warn',
+    check: 'image',
+    detail: `scene ${i.index}: 検品で問題が残った画（${i.check.issues.join(', ')}）— contact.png で確認`,
+  }));
+  return { checked: checked.length, repaired, flagged: flagged.length, findings };
 }
 
 /**
