@@ -76,7 +76,9 @@ function synthesizeOne(index, text, outPath) {
 async function main() {
   console.log('=== VAIZ TTS Generator ===');
 
-  ensureDeps();
+  const backend = process.env.VAIZ_TTS_BACKEND || 'edge-tts';
+  if (backend === 'edge-tts') ensureDeps();
+  else if (backend !== 'voicevox') throw new Error('Unknown TTS backend');
 
   const plan = JSON.parse(await fs.readFile(path.join(OUT_DIR, 'plan.json'), 'utf-8'));
   if (!plan.scenes || plan.scenes.length === 0) {
