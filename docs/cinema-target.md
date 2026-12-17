@@ -1,0 +1,6 @@
+# VAIZ cinema target
+Target: one 90-minute 1080p/24fps feature every 60 minutes, zero incremental cost, subject to legal use and actual capacity. A six-second shot budget is 900 shots / 129,600 frames; this is not the current short-video pipeline.
+
+Chosen stack: OpenCode for engineering; existing zero-price text routing for screenplay drafts; Qwen4-35B-A3B and DeepSeek-V4.1-Flash-1214 are evaluation candidates, not unconditionally free endpoints. FLUX for keyframes; Blender and FFmpeg for reusable geometry, camera motion and compositing; VOICEVOX for approved Japanese voices; evaluate LTX-Video only on verified, permitted GPU capacity. Do not infer quality from software names. Preserve consistent character assets, shot IDs, rights and continuity; check audio, frames, color, narrative, and human review before publication.
+
+Run bun scripts/video/film-plan.mjs <measured-capacity.json>. The planner requires measured shot duration, explicit workload permission, verified zero-cost stop, fresh remaining capacity and quality acceptance. No dispatch or publication. Missing evidence is blocked. Existing vertical short-video flow stays unchanged. Production target is not yet attained.
