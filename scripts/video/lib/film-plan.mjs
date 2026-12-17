@@ -1,6 +1,6 @@
 // Film planning only. No provider dispatch, no invented performance.
 const positive = v => typeof v==='number' && Number.isFinite(v) && v>0;
-export function planFilm({durationSeconds=5400,shotSeconds=6,deadlineSeconds=3600,workers=[],assemblySeconds,qualityReviewSeconds,now=Date.now()}={}) {
+export function planFilm({durationSeconds=5400,shotSeconds=6,deadlineSeconds=3600,workers=[],assemblySeconds=0,qualityReviewSeconds=0,now=Date.now()}={}) {
   if(!positive(durationSeconds)||durationSeconds>10800||!positive(shotSeconds)||shotSeconds>60||!positive(deadlineSeconds)||deadlineSeconds>86400||!Array.isArray(workers)||workers.length>100) throw Error('invalid film target');
   const count=Math.ceil(durationSeconds/shotSeconds);
   if(count>5000)throw Error('too many shots');
