@@ -165,6 +165,9 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `TTS_VOICE` | `ja-JP-NanamiNeural` | edge-tts の音声（男性なら `ja-JP-KeitaNeural`） |
 | `TTS_RATE` | `+0%` | 読み上げ速度（例 `+10%`） |
 | `TTS_PROXY` | (なし) | edge-tts に渡すプロキシ。CI は直結なので不要 |
+| `VAIZ_TTS_ENGINE` | `edge` | `irodori` で Irodori-TTS v5（演技タグ付きの日本語音声, HF ZeroGPU 無料枠, `HF_TOKEN`）。失敗したら全シーン edge-tts |
+| `VAIZ_IRODORI_SEED` | `20260816` | Irodori で声を «作る» シード。変えると語り手の声が変わる |
+| `VAIZ_IRODORI_SPACE` / `VAIZ_IRODORI_URL` | 公式デモ Space | 複製した Space、またはテスト用の偽サーバーに向ける |
 | `CF_TEXT_MODEL` | (階梯) | カンマ区切り。OpenRouter 全滅時のフォールバックを上書きする |
 | `CF_IMAGE_MODEL` | (階梯) | 画像モデルを 1 本に固定する |
 | `VAIZ_TRY_NATIVE_VERTICAL` | `1` | `0` で未検証の縦生成モデルを試さない |
@@ -352,8 +355,21 @@ OSS を読み、VAIZ の無料・無人という前提で効くところだけ�
 | [claude-video](https://github.com/bradautomates/claude-video)（[note](https://note.com/humble_bobcat51/n/n7734d67c9cd8)） | 機械に動画を «見せて» 判断させる | 生成画を Workers AI の視覚モデル（`llama-3.2-11b-vision`, 1 枚 ~20 neurons）で検品し、文字・透かし・破綻・低品質なら別シードで 1 回だけ描き直して良い方を残す |
 | [Pixelle-Video](https://github.com/AIDC-AI/Pixelle-Video)（[note](https://note.com/humble_bobcat51/n/n152732824ecf)） | 企画→画→声→BGM→合成の全自動 | 既に同じ形。Edge-TTS を使う点も同じなので、語の時刻を取り出す方へ伸ばした |
 
-取り込まなかったもの: ElevenLabs Scribe（有料）、ComfyUI ベースの重いワークフロー（無料 CI に載らない）、
-React 製モーショングラフィックス（raea / Remotion 系, 依存が大きい）。
+| [Irodori-TTS v5](https://github.com/Aratako/Irodori-TTS)（[note](https://note.com/humble_bobcat51/n/n76c66fd4504f)） | 声を文章で設計し、本文中のタグで «演じさせる» 日本語 TTS（MIT） | `VAIZ_TTS_ENGINE=irodori`。公式デモ Space（ZeroGPU 無料枠）を呼ぶ。シーン 0 を voice caption + 固定シードで作り、以降はその音声を参照にクローンして声を揃える。冒頭は掴み・最後は背中を押す語り口のタグを付ける。1 シーンでも失敗したら全シーン edge-tts に戻す |
+
+同じ連載から調べて **入れなかった** もの（理由つき）:
+
+| 道具 | 理由 |
+|---|---|
+| Underdog Woof Japanese（CPU だけで動く 40MB の日本語 TTS） | 非商用ライセンス。収益化する発信には使えない |
+| Haas-ja-v1.0（高速な日本語 ASR, Apache-2.0） | NVIDIA GPU + NeMo 前提。無料の CPU ランナーで動かない |
+| ACE Music V1 Flash（ローカル作曲） | VRAM 8GB 以上、重みは独自ライセンス。自前 GPU がある人向け（今は合成劇伴で代替） |
+| HyperFrames / raea / Remocn（コードで組むモーショングラフィックス） | 依存とレンダ時間が大きい。VAIZ の «画 + 字幕» の形では効きが小さい |
+| ElevenLabs Scribe、Seedance、DomoAI など | 有料・従量課金 |
+
+Irodori を既定にしていないのは、(1) 語ごとの発話時刻が返らないのでカラオケ字幕が推定配分に戻ること、
+(2) 本物の Space をこの開発環境から呼べず（`*.hf.space` がネットワーク許可外）偽サーバーでしか通していないこと。
+`VAIZ_TTS_ENGINE=irodori` で 1 本作って耳で比べ、良ければ Repository variables に入れる。
 
 **カラオケ字幕**: 実測と字幕の文字が 1 文字でも合わないシーンは、従来のモーラ推定の配分に戻る
 （`Captions timed to measured speech in X/N scenes` と出る）。塗りは «その語を発音している間» だけで、
@@ -463,6 +479,7 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 | `lib/audio.mjs` | 遅延量と `normalize=0`、loudnorm の測定値パース（無音の `-inf` を渡さない）、BGM のダッキングと音量差 |
 | `lib/qa.mjs` | «通すべきものを通し、止めるべきものを止める» 両方向 |
 | `lib/text.mjs`（実測） | edge-tts の語の時刻と字幕の照合（NFKC・記号無視、1 文字でも違えば推定に戻る）、カードの単調な切り替え、息継ぎで塗りが止まること、`\kf` の端数が積もらないこと |
+| `lib/irodori.mjs` | Irodori Space の 20 個の位置引数の並び、シーン 0 は声を «作る»・以降はクローン（同時指定しない）、タグの無害化、既定エンジンが edge-tts のままであること |
 | `lib/vision-check.mjs` | 視覚モデルの返答の読み取り（読めなければ合格）、描き直しの判断と «良い方» の選び方、シードとプロンプトのずらし方 |
 | `lib/score.mjs` | 全スタイルに音の性格があること、和音の積み方、ピークが揃いクリップしないこと、フェード、決定論性、繋ぎ目ごとに «シュッ» があり間は静かなこと、WAV ヘッダ |
 | `lib/i2v.mjs` / `gradio-client.mjs` | 無料枠の使い順、尺合わせ（遅くする・止める）、各 Space の引数の並び、SSE の読み方、失敗の分類（quota / transient / broken / scene）。Gradio は偽の Space をローカルに立てて通しで叩く（外には出ない） |

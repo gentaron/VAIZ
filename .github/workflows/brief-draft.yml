@@ -66,6 +66,8 @@ jobs:
         env:
           TTS_VOICE: ${{ vars.TTS_VOICE || 'ja-JP-NanamiNeural' }}
           TTS_RATE: ${{ vars.TTS_RATE || '+0%' }}
+          VAIZ_TTS_ENGINE: ${{ vars.VAIZ_TTS_ENGINE || 'edge' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: bun run video:tts
       - name: Animate scenes (image-to-video)
         env:

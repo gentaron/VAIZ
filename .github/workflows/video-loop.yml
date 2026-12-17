@@ -152,6 +152,10 @@ jobs:
           # edge-tts は自前で DNS を引くのでプロキシ環境でだけ必要。
           # GitHub Actions は直結なので未設定のまま（空文字は無視される）。
           TTS_PROXY: ${{ vars.TTS_PROXY }}
+          # 'irodori' で Irodori-TTS v5（演技する日本語音声, HF ZeroGPU 無料枠）。
+          # 失敗したら全シーン edge-tts に戻る。既定は edge（語ごとの実測時刻が取れる）
+          VAIZ_TTS_ENGINE: ${{ vars.VAIZ_TTS_ENGINE || 'edge' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: bun run video:tts
 
       # ── Motion（静止画 → AI 動画クリップ）─────────────────

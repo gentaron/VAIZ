@@ -22,6 +22,9 @@ note の連載（ゆいまる）で紹介された ffmpeg-skill / video-use / cl
 - **生成画の視覚検品と描き直し**（`lib/vision-check.mjs`）— Workers AI の `llama-3.2-11b-vision-instruct`
   で文字・透かし・破綻・点数を見て、落ちた画だけ別シード・回避語付きで 1 回描き直し、良い方を残す。
   `VAIZ_IMAGE_CHECK=0` で止まる。結果は `manifest.json` の `images[].check`。
+- **Irodori-TTS v5（opt-in）** — `VAIZ_TTS_ENGINE=irodori` で、演技タグ付きの日本語音声を
+  公式デモ Space（HF ZeroGPU 無料枠）から。シーン 0 の声を以降のシーンの参照にして声を揃える。
+  1 シーンでも失敗したら全シーン edge-tts で読み直す。`gradio-client.mjs` に `downloadFile`。
 - **QA** — 検品で問題が残った画を warn に、`out/contact.png`（シーンごとの中央コマ）を出力。
   字幕幅の検査は ASS のタグ（`{\kf..}` など）を数えない。
 

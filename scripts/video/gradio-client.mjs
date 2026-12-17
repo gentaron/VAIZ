@@ -123,6 +123,15 @@ export function gradioClient({ base, token, fetch: f = fetch, timeoutMs = 600_00
     async downloadVideo(data) {
       const file = videoFileFrom(data);
       if (!file) throw new SpaceError(`no video in output: ${JSON.stringify(data).slice(0, 200)}`, 'scene');
+      return this.downloadFile(file);
+    },
+
+    /**
+     * 出力のファイル（FileData）を落とす。音声でも動画でも同じ。
+     * @param {{ url?: string, path?: string }} file
+     * @returns {Promise<Uint8Array>}
+     */
+    async downloadFile(file) {
       const url = file.url || `${root}/gradio_api/file=${file.path}`;
       const res = await req(url, {}, 300_000);
       return new Uint8Array(await res.arrayBuffer());
