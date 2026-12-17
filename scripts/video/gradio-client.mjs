@@ -132,7 +132,18 @@ export function gradioClient({ base, token, fetch: f = fetch, timeoutMs = 600_00
      * @returns {Promise<Uint8Array>}
      */
     async downloadFile(file) {
-      const url = file.url || `${root}/gradio_api/file=${file.path}`;
+      // 出力の url は Space の返答そのもの。別のホストを指していたら HF_TOKEN を
+      // そこへ送ってしまうので、Space 自身のオリジンのときだけ従う（他は path で取り直す）。
+      let url = null;
+      if (file.url) {
+        try {
+          if (new URL(file.url).origin === new URL(root).origin) url = file.url;
+        } catch {
+          /* 壊れた URL は path にフォールバック */
+        }
+      }
+      if (!url && file.path) url = `${root}/gradio_api/file=${encodeURI(file.path)}`;
+      if (!url) throw new SpaceError(`output file has no usable url/path: ${JSON.stringify(file).slice(0, 200)}`, 'scene');
       const res = await req(url, {}, 300_000);
       return new Uint8Array(await res.arrayBuffer());
     },

@@ -306,6 +306,26 @@ describe('gradioClient（偽の Space に対して）', () => {
     mode = 'ok';
   });
 
+  test('出力の url が別ホストなら従わず、Space の path で取る（トークンを外へ送らない）', async () => {
+    /** @type {string[]} */
+    const asked = [];
+    const spy = /** @type {typeof fetch} */ ((input, init) => {
+      asked.push(String(input));
+      return fetch(input, init);
+    });
+    const c = gradioClient({ base: `http://localhost:${server.port}`, token: 'hf_x', fetch: spy });
+    const bytes = await c.downloadFile({ url: 'https://evil.example/steal', path: '/tmp/out.mp4' });
+    expect(Array.from(bytes)).toEqual([1, 2, 3]);
+    expect(asked.every((u) => u.startsWith(`http://localhost:${server.port}/`))).toBe(true);
+
+    const same = await c.downloadFile({ url: `http://localhost:${server.port}/gradio_api/file=/tmp/out.mp4` });
+    expect(Array.from(same)).toEqual([1, 2, 3]);
+
+    const err = await c.downloadFile({ url: 'https://evil.example/x' }).catch((e) => e);
+    expect(err).toBeInstanceOf(SpaceError);
+    expect(asked.some((u) => u.includes('evil.example'))).toBe(false);
+  });
+
   test('404 は broken', async () => {
     const c = gradioClient({ base: `http://localhost:${server.port}` });
     const err = await c.call('/missing', []).catch((e) => e);
