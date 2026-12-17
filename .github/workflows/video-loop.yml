@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   video:
+    if: vars.CIRCLECI_PRIMARY != 'true' || github.event_name == 'workflow_dispatch'
     # セルフホストランナーで走らせる。
     #
     # GitHub-hosted の無料枠（private リポジトリで月 2,000 分）を使い切ると、
