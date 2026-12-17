@@ -107,6 +107,48 @@ def synthesize(text: str, voice: str, rate: str, output: str) -> bool:
     return os.path.exists(output) and os.path.getsize(output) > 0
 
 
+def voicevox(text: str, output: str) -> bool:
+    """Opt-in local VOICEVOX, no internet fallback or automatic downloads."""
+    from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request
+    from urllib.parse import urlencode
+
+    if os.environ.get("VAIZ_VOICE_LICENSE_APPROVED") != "1":
+        raise ValueError("Review engine, speaker and commercial output terms first")
+    speaker = os.environ.get("VAIZ_VOICEVOX_SPEAKER", "")
+    if not speaker.isascii() or not speaker.isdigit() or len(speaker) > 6:
+        raise ValueError("Explicit numeric VAIZ_VOICEVOX_SPEAKER required")
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    base = "http://127.0.0.1:50021"
+    query = urlencode({"text": text, "speaker": speaker})
+    with opener.open(Request(base + "/audio_query?" + query, data=b"", method="POST"), timeout=30) as response:
+        raw = response.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise ValueError("audio query too large")
+    params = json.loads(raw)
+    params["outputSamplingRate"] = SAMPLE_RATE
+    params["outputStereo"] = False
+    with opener.open(Request(base + "/synthesis?" + urlencode({"speaker": speaker}),
+                             data=json.dumps(params).encode(),
+                             headers={"Content-Type": "application/json"}, method="POST"),
+                     timeout=120) as response:
+        wav = response.read(32_000_001)
+    if not wav or len(wav) > 32_000_000:
+        raise ValueError("invalid WAV length")
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_path = os.path.join(tmp, "raw.wav")
+        with open(raw_path, "wb") as stream:
+            stream.write(wav)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw_path,
+                        "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", output],
+                       check=True, timeout=120)
+    return wav_duration(output) > 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="VAIZ TTS Helper")
     parser.add_argument("--text", required=True, help="Japanese narration text")
@@ -121,6 +163,15 @@ def main():
         sys.exit(1)
 
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+
+    backend = os.environ.get('VAIZ_TTS_BACKEND', 'edge-tts')
+    if backend == 'voicevox':
+        if not voicevox(text, args.output):
+            raise RuntimeError('Local VOICEVOX failed; no external fallback')
+        print(f'{wav_duration(args.output):.3f}')
+        return
+    if backend != 'edge-tts':
+        raise ValueError('Unknown TTS backend')
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if synthesize(text, args.voice, args.rate, args.output):
