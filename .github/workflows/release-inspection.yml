@@ -1,0 +1,20 @@
+name: Release inspection
+on:
+  pull_request:
+  push:
+    branches: ['feat/release-checks-1217']
+    paths: ['security/**', '.github/workflows/release-inspection.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node security/release-check.mjs --test
+      - run: node security/release-check.mjs --tracked
+      - run: bash security/ship-check.sh README.md

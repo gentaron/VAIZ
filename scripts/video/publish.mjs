@@ -274,6 +274,8 @@ async function main() {
 
   // Fail before any API call or draft Release creation if the render violates the contract.
   inspectFinal(finalPath);
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('node', ['security/release-check.mjs', finalPath], { stdio: 'inherit' });
 
   const issueId = plan._issue?.id;
   const identifier = plan._issue?.identifier || 'unknown';
