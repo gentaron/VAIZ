@@ -424,3 +424,147 @@ export function distributeCards(cards, startSec, totalSec) {
     return card;
   });
 }
+
+// ═══════════════════════════════════════════════════════════════
+// 字幕カードを «実際の発話» に合わせる（edge-tts の WordBoundary）
+//
+// distributeCards はモーラ数からの推定で、1 枚あたり数百 ms はずれうる。
+// edge-tts は語ごとに «どこで発音したか» を返すので、それがあれば推定をやめ、
+// カードの切り替えと語ごとのハイライト（カラオケ）を実測に合わせる。
+//
+// 照合は «文字と数字だけ» を NFKC で揃えて比べる（句読点・空白・記号は無視）。
+// 一致しなければ null を返し、呼び出し側は従来の推定配分に戻る。
+// ═══════════════════════════════════════════════════════════════
+
+const KEY_CHAR = /[\p{L}\p{N}]/u;
+
+/** 照合用のキー列: 1 文字ずつ NFKC にして、文字・数字だけを小文字で残す */
+function keyChars(ch) {
+  return [...ch.normalize('NFKC').toLowerCase()].filter((c) => KEY_CHAR.test(c));
+}
+
+/**
+ * @typedef {{ text: string, start: number, end: number }} SpokenWord
+ * @typedef {{ text: string, start: number, end: number }} KaraokeSegment
+ */
+
+/**
+ * カードを語の実測時刻に合わせる。
+ *
+ * @param {string[][]} cards splitCaptionCards の結果
+ * @param {SpokenWord[]} words クリップ先頭からの秒（edge-tts の WordBoundary）
+ * @param {number} startSec シーンの音声開始（タイムライン上）
+ * @param {number} totalSec シーンの音声実測長
+ * @param {{ lead?: number }} [opts] lead: カードを発話より少し先に出す秒数
+ * @returns {Array<{ lines: string[], start: number, end: number, segments: KaraokeSegment[] }> | null}
+ */
+export function alignCardsToWords(cards, words, startSec, totalSec, { lead = 0.08 } = {}) {
+  if (!Array.isArray(words) || words.length === 0 || cards.length === 0) return null;
+
+  // 語側: キー文字ごとの «発音された時刻»（語の中は文字数で按分）
+  const wordKeys = [];
+  words.forEach((w, wi) => {
+    const keys = keyChars(String(w.text ?? ''));
+    const s = Number(w.start);
+    const e = Math.max(s, Number(w.end) || s);
+    if (!Number.isFinite(s)) return;
+    keys.forEach((k, j) => wordKeys.push({ k, wi, t: s + ((e - s) * j) / keys.length, e }));
+  });
+
+  // カード側: 元の文字ごとに、どのキー文字に当たるか
+  /** @type {Array<{ card: number, line: number, ch: string, key: number }>} */
+  const chars = [];
+  let keyCount = 0;
+  cards.forEach((lines, ci) =>
+    lines.forEach((line, li) => {
+      for (const ch of line) {
+        const n = keyChars(ch).length;
+        chars.push({ card: ci, line: li, ch, key: n > 0 ? keyCount : -1 });
+        keyCount += n;
+      }
+    }),
+  );
+
+  if (keyCount !== wordKeys.length || keyCount === 0) return null;
+  const cardKeys = chars.flatMap((c) => keyChars(c.ch));
+  for (let i = 0; i < keyCount; i++) if (cardKeys[i] !== wordKeys[i].k) return null;
+
+  const sceneEnd = startSec + totalSec;
+  const at = (key) => startSec + Math.min(totalSec, Math.max(0, wordKeys[key].t));
+
+  // カードの開始 = 最初のキー文字の発音時刻 - lead。単調に、シーンの中に収める
+  const starts = cards.map((_, ci) => {
+    const first = chars.find((c) => c.card === ci && c.key >= 0);
+    return first ? at(first.key) - lead : null;
+  });
+  let prev = startSec;
+  const fixed = starts.map((s, ci) => {
+    const v = ci === 0 ? startSec : Math.min(sceneEnd, Math.max(prev, s ?? prev));
+    prev = v;
+    return v;
+  });
+
+  return cards.map((lines, ci) => {
+    const start = fixed[ci];
+    const end = ci === cards.length - 1 ? sceneEnd : fixed[ci + 1];
+
+    // 語ごとにまとめる（記号は直前の語に付ける）。行の境目は \N で残す
+    /** @type {Array<{ text: string, t: number | null, wi: number, e: number | null }>} */
+    const groups = [];
+    let lastLine = 0;
+    for (const c of chars.filter((x) => x.card === ci)) {
+      const br = c.line !== lastLine ? '\\N' : '';
+      lastLine = c.line;
+      const wi = c.key >= 0 ? wordKeys[c.key].wi : -1;
+      const g = groups[groups.length - 1];
+      const e = c.key >= 0 ? startSec + Math.min(totalSec, wordKeys[c.key].e) : null;
+      if (g && (wi === -1 || wi === g.wi)) {
+        g.text += br + c.ch;
+        if (e !== null) g.e = Math.max(g.e ?? e, e);
+      } else if (!g && wi === -1) {
+        groups.push({ text: br + c.ch, t: null, wi: -1, e: null });
+      } else {
+        groups.push({ text: br + c.ch, t: Math.max(start, at(c.key)), wi, e });
+      }
+    }
+    // 先頭が記号だけのまとまりなら次の語に吸収させる
+    if (groups.length > 1 && groups[0].t === null) {
+      groups[1].text = groups[0].text + groups[1].text;
+      // 記号だけの頭は時刻を持たないので、次の語の時刻をそのまま使う
+      groups.shift();
+    }
+    // 塗りは «その語を発音している間» だけ。句読点の息継ぎの間は塗り終えたまま待つ
+    const segments = groups.map((g, gi) => {
+      const s = g.t ?? start;
+      const next = gi + 1 < groups.length ? groups[gi + 1].t ?? end : end;
+      const spokenEnd = g.e ?? next;
+      return { text: g.text, start: s, end: Math.min(end, next, Math.max(s, spokenEnd)) };
+    });
+    return { lines, start, end, segments };
+  });
+}
+
+/**
+ * カードを ASS のカラオケ（\kf: 左から塗る）の本文にする。
+ * 先頭の «まだ誰も喋っていない» 時間は空の \k で待つ。
+ * 端数の累積でずれないよう、境目の時刻を centisecond に丸めてから差を取る。
+ *
+ * @param {{ start: number, segments: KaraokeSegment[] }} card
+ * @returns {string}
+ */
+export function karaokeText(card) {
+  const cs = (t) => Math.round(t * 100);
+  let cursor = cs(card.start);
+  let out = '';
+  for (const seg of card.segments) {
+    const s = cs(seg.start);
+    if (s > cursor) {
+      out += `{\\k${s - cursor}}`;
+      cursor = s;
+    }
+    const e = Math.max(cursor, cs(seg.end));
+    out += `{\\kf${e - cursor}}${seg.text}`;
+    cursor = e;
+  }
+  return out;
+}

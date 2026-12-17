@@ -240,7 +240,9 @@ export function checkCaptions(ass) {
     .filter((l) => l.startsWith('Dialogue:'))
     .map((l) => {
       const parts = l.split(',');
-      return { start: parseAssTime(parts[1]), end: parseAssTime(parts[2]), text: parts.slice(9).join(',') };
+      // {\kf33} などの演出タグは画面に出ない。幅・行数は «見える文字» だけで測る
+      const text = parts.slice(9).join(',').replace(/\{[^}]*\}/g, '');
+      return { start: parseAssTime(parts[1]), end: parseAssTime(parts[2]), text };
     });
 
   if (rows.length === 0) {
@@ -334,6 +336,27 @@ export function summarizeMotion(manifest, total) {
     });
   }
   return { animated: done.length, total, providers, findings };
+}
+
+/**
+ * 画の検品結果（images.mjs の reviewAndRepair が manifest に残す check）をまとめる。
+ * 描き直しても問題が残った画は warn（公開は止めない。人が見て決める）。
+ *
+ * @param {{ images?: Array<{ index: number, check?: { score: number | null, issues: string[], repaired: boolean } }> } | null} manifest
+ * @returns {{ checked: number, repaired: number, flagged: number, findings: Finding[] }}
+ */
+export function summarizeImageChecks(manifest) {
+  const images = Array.isArray(manifest?.images) ? manifest.images : [];
+  const checked = images.filter((i) => i?.check && i.check.score !== null);
+  const repaired = images.filter((i) => i?.check?.repaired).length;
+  const flagged = images.filter((i) => Array.isArray(i?.check?.issues) && i.check.issues.length > 0);
+  /** @type {Finding[]} */
+  const findings = flagged.map((i) => ({
+    level: 'warn',
+    check: 'image',
+    detail: `scene ${i.index}: 検品で問題が残った画（${i.check.issues.join(', ')}）— contact.png で確認`,
+  }));
+  return { checked: checked.length, repaired, flagged: flagged.length, findings };
 }
 
 /**

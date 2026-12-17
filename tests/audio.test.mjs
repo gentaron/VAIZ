@@ -206,3 +206,22 @@ describe('finalAudioGraph — 効果音', () => {
     expect(gain).toBeLessThanOrEqual(-12);
   });
 });
+
+describe('narrationMix の継ぎ目', () => {
+  test('クリップの頭と尻に 30ms のフェード（プチノイズ除け）', async () => {
+    const { CLIP_FADE } = await import('../scripts/video/lib/audio.mjs');
+    expect(CLIP_FADE).toBe(0.03);
+    const { chains } = narrationMix(timeline.scenes, 0);
+    timeline.scenes.forEach((s, i) => {
+      const dur = s.audioEnd - s.audioStart;
+      expect(chains[i]).toContain('afade=t=in:st=0:d=0.03');
+      expect(chains[i]).toContain(`afade=t=out:st=${(dur - 0.03).toFixed(3)}:d=0.03`);
+      expect(chains[i].indexOf('afade')).toBeLessThan(chains[i].indexOf('adelay'));
+    });
+  });
+
+  test('ごく短いクリップにはフェードを掛けない', () => {
+    const { chains } = narrationMix([{ audioStart: 1, audioEnd: 1.05 }], 0);
+    expect(chains[0]).not.toContain('afade');
+  });
+});

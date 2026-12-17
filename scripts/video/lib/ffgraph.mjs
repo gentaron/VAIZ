@@ -25,7 +25,7 @@
  * グラフを組む部分を副作用から切り離してテストできるようにしている。
  */
 
-import { distributeCards, splitCaptionCards, textWidth } from './text.mjs';
+import { alignCardsToWords, distributeCards, karaokeText, splitCaptionCards, textWidth } from './text.mjs';
 
 export const W = 1080;
 export const H = 1920;
@@ -376,19 +376,29 @@ export function escapeAssText(text) {
  * 折り返しは BudouX の文節境界（lib/text.mjs）。文字数だけで折ると
  * 「集合的記 / 憶とは」のように語の途中で切れ、読み直しが起きる。
  *
+ * 語ごとの実測時刻（words, edge-tts の WordBoundary）があるシーンは、カードの切り替えを
+ * 実際の発話に合わせ、karaoke が真なら語ごとに金色へ塗っていく（\kf）。
+ * ゆっくり読む人も速く読む人も «今どこを喋っているか» を見失わない。
+ * 実測が無い・本文と照合できないシーンは従来のモーラ推定の配分のまま。
+ *
  * @param {{ scenes: Array<{ narration: string }> }} plan
  * @param {{ scenes: Array<{ audioStart: number, audioEnd: number }> }} timeline
+ * @param {{ words?: Array<Array<{ text: string, start: number, end: number }> | null>, karaoke?: boolean }} [opts]
  */
-export function buildASS(plan, timeline) {
+export function buildASS(plan, timeline, { words = [], karaoke = true } = {}) {
   const warnings = [];
   const events = [];
+  let aligned = 0;
 
   timeline.scenes.forEach((s, i) => {
     const narration = escapeAssText(plan.scenes[i].narration);
     const cards = splitCaptionCards(narration, MAX_LINE_WIDTH, MAX_CAPTION_LINES);
     if (cards.length === 0) return;
 
-    const timed = distributeCards(cards, s.audioStart, s.audioEnd - s.audioStart);
+    const total = s.audioEnd - s.audioStart;
+    const spoken = alignCardsToWords(cards, words[i] || [], s.audioStart, total);
+    if (spoken) aligned++;
+    const timed = spoken || distributeCards(cards, s.audioStart, total);
     for (const card of timed) {
       if (card.end - card.start < MIN_CARD_SECONDS) {
         warnings.push(
@@ -402,10 +412,21 @@ export function buildASS(plan, timeline) {
           warnings.push(`scene ${i}: 「${line}」が 1 行の幅を超える`);
         }
       }
-      events.push(
-        `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
-          `Default,,0,0,0,,${card.lines.join('\\N')}`,
-      );
+      /** @type {Array<{ text: string, start: number, end: number }> | null} */
+      const segs = 'segments' in card ? /** @type {any} */ (card).segments : null;
+      if (karaoke && segs && segs.length > 0) {
+        // 出だしだけ 92% → 100% に «ふっと» 立ち上げる（120ms）。読み始めの合図
+        events.push(
+          `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
+            `Karaoke,,0,0,0,,{\\fad(60,0)\\fscx92\\fscy92\\t(0,120,\\fscx100\\fscy100)}` +
+            karaokeText({ start: card.start, segments: segs }),
+        );
+      } else {
+        events.push(
+          `Dialogue: 0,${assTime(card.start)},${assTime(card.end)},` +
+            `Default,,0,0,0,,${card.lines.join('\\N')}`,
+        );
+      }
     }
   });
 
@@ -422,11 +443,15 @@ YCbCr Matrix: TV.709
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${FONT},${FONT_SIZE},&H00FFFFFF,&H000000FF,&H00141414,&H64000000,-1,0,0,0,100,100,1,0,1,5,1,2,${SUB_MARGIN_X},${SUB_MARGIN_X},${SUB_MARGIN_V},1
+Style: Karaoke,${FONT},${FONT_SIZE},${KARAOKE_SUNG},&H00FFFFFF,&H00141414,&H64000000,-1,0,0,0,100,100,1,0,1,5,1,2,${SUB_MARGIN_X},${SUB_MARGIN_X},${SUB_MARGIN_V},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${events.join('\n')}
 `;
 
-  return { text, warnings };
+  return { text, warnings, aligned };
 }
+
+/** カラオケで «喋り終えた» 語の色（ASS は &HAABBGGRR）。暖かい金色 RGB(255,216,64) */
+export const KARAOKE_SUNG = '&H0040D8FF';

@@ -27,6 +27,9 @@
  */
 
 /** 配信プラットフォームの再生基準（LUFS）。3 社とも概ねこの付近。 */
+/** ナレーションの各クリップの頭尾フェード（秒） */
+export const CLIP_FADE = 0.03;
+
 export const TARGET_LUFS = -14;
 /** True Peak の上限（dBTP）。AAC 変換後のオーバーシュートに余裕を残す。 */
 export const TARGET_TP = -1.5;
@@ -39,7 +42,7 @@ export const TARGET_LRA = 11;
  * 入力 index は «0 番目の音声が何番目の入力か» を offset で受ける
  * （最終パスでは画像入力が先に並ぶため）。
  *
- * @param {Array<{ audioStart: number }>} scenes
+ * @param {Array<{ audioStart: number, audioEnd?: number }>} scenes
  * @param {number} inputOffset
  * @returns {{ chains: string[], label: string }}
  */
@@ -49,9 +52,16 @@ export function narrationMix(scenes, inputOffset = 0) {
 
   scenes.forEach((s, i) => {
     const delayMs = Math.round(s.audioStart * 1000);
+    // 30ms の頭尾フェード。クリップの端で波形がゼロを跨がずに切れていると、
+    // 繋ぎ目で «プツッ» と鳴る（video-use がカットごとに入れているのと同じ処置）。
+    const dur = Math.max(0, (s.audioEnd ?? s.audioStart) - s.audioStart);
+    const fades =
+      dur > 0.1
+        ? `afade=t=in:st=0:d=${CLIP_FADE},afade=t=out:st=${(dur - CLIP_FADE).toFixed(3)}:d=${CLIP_FADE},`
+        : '';
     chains.push(
       `[${i + inputOffset}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,` +
-        `adelay=${delayMs}:all=1[a${i}]`,
+        `${fades}adelay=${delayMs}:all=1[a${i}]`,
     );
     labels.push(`[a${i}]`);
   });

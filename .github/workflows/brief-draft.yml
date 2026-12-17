@@ -60,6 +60,7 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          VAIZ_IMAGE_CHECK: ${{ vars.VAIZ_IMAGE_CHECK || '1' }}
         run: bun run video:images
       - name: Generate speech
         env:
@@ -76,6 +77,7 @@ jobs:
         env:
           VAIZ_SCORE: ${{ vars.VAIZ_SCORE || 'off' }}
           VAIZ_SFX: ${{ vars.VAIZ_SFX || 'off' }}
+          VAIZ_KARAOKE: ${{ vars.VAIZ_KARAOKE || 'on' }}
         run: bun run video:render
       - name: Validate offline final-video contract
         run: bun run video:validate

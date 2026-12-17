@@ -139,6 +139,8 @@ jobs:
           CF_IMAGE_MODEL: ${{ vars.CF_IMAGE_MODEL }}
           # '0' にすると未検証の縦生成モデルを試さず flux-1-schnell に直行する
           VAIZ_TRY_NATIVE_VERTICAL: ${{ vars.VAIZ_TRY_NATIVE_VERTICAL || '1' }}
+          # 生成画を視覚モデルで検品し、落ちた画だけ 1 回描き直す（'0' で止める）
+          VAIZ_IMAGE_CHECK: ${{ vars.VAIZ_IMAGE_CHECK || '1' }}
         run: bun run video:images
 
       # ── TTS ───────────────────────────────────────────────
@@ -187,6 +189,8 @@ jobs:
           # 合成の劇伴と効果音。既定は入れない（人が一度聞いて良ければ on）
           VAIZ_SCORE: ${{ vars.VAIZ_SCORE || 'off' }}
           VAIZ_SFX: ${{ vars.VAIZ_SFX || 'off' }}
+          # 実測の発話時刻で語ごとに塗る字幕。'off' で塗りだけ止める
+          VAIZ_KARAOKE: ${{ vars.VAIZ_KARAOKE || 'on' }}
         run: bun run video:render
 
       # ── 品質ゲート ────────────────────────────────────────

@@ -26,6 +26,7 @@
  *    推測ではなく事実として読めるようにするため。
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,10 +38,22 @@ import {
   isRetryable,
   modelLadder,
   HERO_MODEL,
+  IMAGE_NEURON_BUDGET,
   useHero,
   shouldFallBack,
 } from './lib/cf-image.mjs';
 import { buildPrompt, pickStyle } from './lib/style.mjs';
+import {
+  better,
+  judge,
+  parseVerdict,
+  repairPrompt,
+  repairSeed,
+  VISION_MODEL,
+  VISION_NEURONS,
+  VISION_PROMPT,
+} from './lib/vision-check.mjs';
+
 
 /**
  * HTTP ステータスを載せて投げ直すためのエラー。
@@ -56,6 +69,8 @@ const IMG_DIR = path.join(OUT_DIR, 'img');
 const MANIFEST = path.join(IMG_DIR, 'manifest.json');
 
 const MAX_ATTEMPTS = 4;
+/** Workers AI の API の根。テストで手元の偽サーバへ向けるためだけに上書きできる */
+const CF_API_BASE = process.env.CF_API_BASE || 'https://api.cloudflare.com/client/v4';
 const MAX_BACKOFF_MS = 30_000;
 
 // ═══════════════════════════════════════════════════════════════
@@ -74,7 +89,7 @@ async function generateImage(model, args) {
   if (!accountId) throw new Error('CF_ACCOUNT_ID is not set');
   if (!token) throw new Error('CF_API_TOKEN is not set');
 
-  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model.id}`;
+  const url = `${CF_API_BASE}/accounts/${accountId}/ai/run/${model.id}`;
   const fields = model.build(args);
 
   /** @type {RequestInit} */
@@ -110,6 +125,129 @@ async function generateImage(model, args) {
   if (contentType.includes('image')) return Buffer.from(await res.arrayBuffer());
 
   return decodeImageJson(/** @type {{ image?: string }} */ (await res.json()));
+}
+
+/**
+ * 画を視覚モデルに見せて判定を受け取る。失敗したら null（= 検品できず、止めない）。
+ *
+ * 送る前に 448 幅へ縮める（判定には十分で、リクエストが 1/5 になる）。
+ * Llama 3.2 Vision は初回に «agree»（Meta のライセンス同意）を求めるので、
+ * そう返されたら一度だけ同意してから投げ直す。
+ *
+ * @param {string} file
+ * @returns {Promise<import('./lib/vision-check.mjs').Verdict | null>}
+ */
+async function inspectImage(file) {
+  const accountId = process.env.CF_ACCOUNT_ID;
+  const token = process.env.CF_API_TOKEN;
+  if (!accountId || !token) return null;
+  const url = `${CF_API_BASE}/accounts/${accountId}/ai/run/${VISION_MODEL}`;
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  let small;
+  try {
+    small = execFileSync('ffmpeg', [
+      '-v', 'error', '-i', file, '-vf', 'scale=448:-2', '-frames:v', '1', '-q:v', '4',
+      '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1',
+    ]);
+  } catch {
+    return null;
+  }
+  const body = JSON.stringify({
+    prompt: VISION_PROMPT,
+    image: [...small],
+    max_tokens: 120,
+    temperature: 0,
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, { method: 'POST', headers, body });
+      const text = await res.text();
+      if (!res.ok) {
+        if (attempt === 0 && /agree/i.test(text)) {
+          await fetch(url, { method: 'POST', headers, body: JSON.stringify({ prompt: 'agree' }) });
+          continue;
+        }
+        console.warn(`        vision check unavailable (HTTP ${res.status}) — keeping the image`);
+        return null;
+      }
+      const json = JSON.parse(text);
+      return parseVerdict(json?.result?.response ?? json?.response);
+    } catch (err) {
+      console.warn(`        vision check failed (${err.message}) — keeping the image`);
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 全シーンを検品し、落ちた画は 1 回だけ «シードを変え、問題を避けるよう明示して» 描き直す。
+ * 描き直した方が良ければ差し替え、そうでなければ元の画を残す。予算を超えるなら描き直さない。
+ *
+ * @param {{ produced: Array<{ index: number, file: string, model: string, check?: unknown }>, scenes: Array<{ image_prompt: string }>, style: ReturnType<typeof pickStyle>, models: ImageModel[], neurons: number }} input
+ * @returns {Promise<number>} 使ったニューロン（検品 + 描き直し）
+ */
+async function reviewAndRepair({ produced, scenes, style, models, neurons }) {
+  let spent = 0;
+  let repaired = 0;
+  console.log(`\nReviewing images with ${VISION_MODEL.split('/').pop()}...`);
+  for (const p of produced) {
+    const file = path.join(IMG_DIR, p.file);
+    const verdict = await inspectImage(file);
+    spent += VISION_NEURONS;
+    const first = judge(verdict);
+    p.check = { score: verdict?.score ?? null, issues: first.issues, repaired: false };
+    if (!verdict) continue;
+    console.log(
+      `  [${p.index}] score ${verdict.score}/10` +
+        (first.pass ? ' — ok' : ` — ${first.issues.join(', ')} (${verdict.reason})`),
+    );
+    if (first.pass) continue;
+
+    const model = models.find((m) => m.id === p.model);
+    if (!model) continue;
+    if (neurons + spent + model.neurons + VISION_NEURONS > IMAGE_NEURON_BUDGET) {
+      console.log(`  [${p.index}] not repainting: the neuron budget would be exceeded`);
+      continue;
+    }
+    const args = {
+      prompt: buildPrompt(
+        repairPrompt(scenes[p.index].image_prompt, first.issues),
+        style.positive,
+        model.maxPromptChars,
+      ),
+      negative: model.supportsNegative ? style.negative : '',
+      seed: model.supportsSeed ? repairSeed(style.seed, p.index) : 0,
+    };
+    let buf;
+    try {
+      buf = await generateImage(model, args);
+    } catch (err) {
+      console.warn(`  [${p.index}] repaint failed (${err.message}) — keeping the original`);
+      continue;
+    }
+    spent += model.neurons;
+    const candidate = path.join(IMG_DIR, `${p.index}.retry.${extensionFor(buf)}`);
+    await fs.writeFile(candidate, buf);
+    const second = await inspectImage(candidate);
+    spent += VISION_NEURONS;
+    if (better(verdict, second) === 'b') {
+      const finalPath = path.join(IMG_DIR, `${p.index}.${extensionFor(buf)}`);
+      await fs.rm(file, { force: true });
+      await fs.rename(candidate, finalPath);
+      p.file = path.basename(finalPath);
+      p.check = { score: second?.score ?? null, issues: judge(second).issues, repaired: true };
+      repaired++;
+      console.log(`  [${p.index}] repainted → score ${second?.score ?? '?'}/10 (kept)`);
+    } else {
+      await fs.rm(candidate, { force: true });
+      console.log(`  [${p.index}] repaint was not better — keeping the original`);
+    }
+  }
+  console.log(`Review done: ${repaired} image(s) repainted, ~${spent} neurons`);
+  return spent;
 }
 
 /** すでに生成済みのシーンがあれば読み飛ばす（途中失敗からの再開用） */
@@ -296,7 +434,20 @@ async function main() {
 
   const hero = useHero({ scenes: plan.scenes.length, ladder });
   if (hero) console.log(`Hero    : scene 0 with ${HERO_MODEL.id} (~${HERO_MODEL.neurons} neurons)`);
-  const { produced, neurons, model } = await generateAll({ scenes: plan.scenes, style, ladder, hero });
+  const gen = await generateAll({ scenes: plan.scenes, style, ladder, hero });
+  const { produced, model } = gen;
+  let neurons = gen.neurons;
+
+  // 検品と描き直し（VAIZ_IMAGE_CHECK=0 で止める）
+  if (process.env.VAIZ_IMAGE_CHECK !== '0') {
+    neurons += await reviewAndRepair({
+      produced,
+      scenes: plan.scenes,
+      style,
+      models: [HERO_MODEL, ...ladder],
+      neurons,
+    });
+  }
 
   // render.mjs への契約。«縦で来たか» を推測させないために残す。
   const allVertical = produced.every((p) => p.vertical);

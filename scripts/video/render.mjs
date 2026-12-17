@@ -24,6 +24,7 @@
  *   VAIZ_BGM=off          BGM を使わない（素材も合成も）
  *   VAIZ_SCORE=on         assets/bgm が無いとき、劇伴を合成して敷く（既定は敷かない）
  *   VAIZ_SFX=on           効果音（冒頭の一撃・繋ぎ目のシュッ）を入れる（既定は入れない）
+ *   VAIZ_KARAOKE=off      語ごとに塗る字幕をやめる（実測の時刻合わせは残る）
  *   VAIZ_FINISH=off       仕上げ（deband・ビネット・粒子）を掛けない
  *   VAIZ_GRAIN            粒子の強さ 0..10（既定 4）
  *   VAIZ_X264_PRESET      既定 slow（遅いほど同じビットレートで画が良い）
@@ -190,6 +191,30 @@ async function loadClips() {
   return clips;
 }
 
+/**
+ * tts.mjs が書いた «語ごとの実際の発話時刻» を読む。
+ * 無い・壊れている・中身が無いシーンは null（字幕はモーラ推定に戻る）。
+ * ファイル名は timing.json から来るので、AUDIO_DIR の外を指していたら読まない。
+ *
+ * @param {Array<{ words?: string }>} timing
+ * @returns {Promise<Array<Array<{ text: string, start: number, end: number }> | null>>}
+ */
+async function loadWords(timing) {
+  return Promise.all(
+    timing.map(async (t) => {
+      if (typeof t.words !== 'string' || !t.words) return null;
+      const p = path.resolve(AUDIO_DIR, t.words);
+      if (!p.startsWith(AUDIO_DIR + path.sep)) return null;
+      try {
+        const list = JSON.parse(await fs.readFile(p, 'utf-8'));
+        return Array.isArray(list) && list.length > 0 ? list : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+}
+
 /** assets/bgm に置かれた音楽ファイル（最初の 1 つ）を探す */
 function findBgm() {
   if (process.env.VAIZ_BGM === 'off') return null;
@@ -298,11 +323,18 @@ function measureLoudness(voicePath) {
 // ═══════════════════════════════════════════════════════════════
 // パス 3 — 唯一のエンコード
 // ═══════════════════════════════════════════════════════════════
-async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmPath, bgmGainDb, sfxPath, clips }) {
+async function renderFinal({ plan, timeline, vertical, voicePath, measured, bgmPath, bgmGainDb, sfxPath, clips, words }) {
   const finalPath = path.join(OUT_DIR, 'final.mp4');
   const assName = 'subtitles.ass'; // cwd が OUT_DIR なのでパスのエスケープが要らない
 
-  const { text, warnings } = buildASS(plan, timeline);
+  const { text, warnings, aligned } = buildASS(plan, timeline, {
+    words,
+    karaoke: process.env.VAIZ_KARAOKE !== 'off',
+  });
+  console.log(
+    `  Captions timed to measured speech in ${aligned}/${plan.scenes.length} scenes` +
+      (aligned < plan.scenes.length ? ' (others use the mora estimate)' : ''),
+  );
   for (const w of warnings) console.warn(`  WARNING: ${w}`);
   await fs.writeFile(path.join(OUT_DIR, assName), text, 'utf-8');
   const cards = text.split('\n').filter((l) => l.startsWith('Dialogue:')).length;
@@ -438,6 +470,7 @@ async function main() {
   }
 
   const timeline = buildTimeline(timing);
+  const words = await loadWords(timing);
   const vertical = await resolveVertical(timeline.scenes.length);
   const clips = await loadClips();
   const bed = await prepareBeds({ plan, timeline });
@@ -468,6 +501,7 @@ async function main() {
     bgmGainDb: bed.bgmGainDb,
     sfxPath: bed.sfxPath,
     clips,
+    words,
   });
 
   const info = ffprobeJson(finalPath);
@@ -502,4 +536,4 @@ if (import.meta.main) {
   });
 }
 
-export { findBgm, findImage, loadClips, prepareBeds, renderVoice, resolveVertical };
+export { findBgm, findImage, loadClips, loadWords, prepareBeds, renderVoice, resolveVertical };

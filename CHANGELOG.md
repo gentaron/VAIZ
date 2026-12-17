@@ -9,6 +9,24 @@
 
 ## [Unreleased]
 
+### Added — 実測で合わせる・機械に見せる（動画系 OSS の研究から）
+
+note の連載（ゆいまる）で紹介された ffmpeg-skill / video-use / claude-video / Pixelle-Video を読み、
+無料・無人で効くところを移した（README «研究ノートから取り込んだもの»）。
+
+- **カラオケ字幕を実測の発話時刻で** — `tts_helper.py` が edge-tts の WordBoundary を
+  `out/audio/{i}.words.json` に書き、`timing.json` に `words` を足す（任意項目, 既存の読み手は壊れない）。
+  `alignCardsToWords` が字幕カードの切り替えと語ごとの `\kf` を合わせる。合わないシーンは従来の推定。
+  `VAIZ_KARAOKE=off` で塗りだけ止まる。
+- **ナレーションの継ぎ目に 30ms のフェード**（`CLIP_FADE`）。
+- **生成画の視覚検品と描き直し**（`lib/vision-check.mjs`）— Workers AI の `llama-3.2-11b-vision-instruct`
+  で文字・透かし・破綻・点数を見て、落ちた画だけ別シード・回避語付きで 1 回描き直し、良い方を残す。
+  `VAIZ_IMAGE_CHECK=0` で止まる。結果は `manifest.json` の `images[].check`。
+- **QA** — 検品で問題が残った画を warn に、`out/contact.png`（シーンごとの中央コマ）を出力。
+  字幕幅の検査は ASS のタグ（`{\kf..}` など）を数えない。
+
+下流リポジトリ: なし（`timing.json` / `manifest.json` は項目を足しただけ）。
+
 ### Added — 仕上げの層（画・音・エンコード）
 
 - **主役の 1 枚** — フック（シーン 0）だけを `flux-2-klein-9b` で描く（約 1,542 neurons）。

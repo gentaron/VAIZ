@@ -174,6 +174,9 @@ xfade の offset    = clip[i] の開始位置（同じ数列をそのまま使�
 | `VAIZ_SCORE` | `off` | `on` で、`assets/bgm/` が空のとき劇伴をその場で合成して敷く |
 | `VAIZ_SFX` | `off` | `on` で、冒頭の一撃と繋ぎ目ごとの «シュッ» を薄く足す（沈めない） |
 | `VAIZ_HERO_IMAGE` | `1` | `0` でフックの 1 枚を FLUX.2 klein 9B にしない |
+| `VAIZ_IMAGE_CHECK` | `1` | `0` で生成画の視覚検品と描き直しをしない |
+| `VAIZ_KARAOKE` | `on` | `off` で語ごとの塗り（カラオケ）を止める。時刻は実測のまま |
+| `CF_API_BASE` | Cloudflare 本番 | テスト用に Workers AI の URL を差し替える（偽サーバー向け） |
 | `VAIZ_FINISH` | `on` | `off` で仕上げ（deband・ビネット・フィルム粒子）を掛けない |
 | `VAIZ_GRAIN` | `4` | フィルム粒子の強さ（0..10, 0 で無し） |
 | `VAIZ_X264_PRESET` | `slow` | x264 の速さ。遅いほど同じビットレートで画が良い（`medium` で約 2 倍速） |
@@ -337,6 +340,29 @@ BGM は既定で入れていない。`assets/bgm/` に音楽ファイルを 1 �
 質感の差を揃え、配信側の再圧縮でのバンディングも防ぐ）。エンコードは x264 `slow` +
 `aq-mode=3`（暗部にビットを回す）。
 
+### 研究ノートから取り込んだもの（2026-12）
+
+動画づくりの道具を紹介している note の連載（ゆいまる / humble_bobcat51）で取り上げられた
+OSS を読み、VAIZ の無料・無人という前提で効くところだけを移した。道具そのものは入れていない。
+
+| 元の道具 | 何を借りたか | VAIZ での形 |
+|---|---|---|
+| [ffmpeg-skill](https://github.com/kajisho5/ffmpeg-skill)（[note](https://note.com/humble_bobcat51/n/n8212e4764592)） | 語ごとに光るカラオケ字幕、検証してから渡す、確認用の一覧 | edge-tts の WordBoundary（**実測の発話時刻**）で字幕カードの切り替えと `\kf` の塗りを合わせる。QA で `out/contact.png`（シーンごとの中央コマ） |
+| [video-use](https://github.com/browser-use/video-use)（[note](https://note.com/humble_bobcat51/n/n7d2fdcce4c1a)） | カットごとに 30ms の音声フェード、カットを自分で見て評価する | ナレーションの各クリップの頭と尻に 30ms のフェード（プチノイズ除け） |
+| [claude-video](https://github.com/bradautomates/claude-video)（[note](https://note.com/humble_bobcat51/n/n7734d67c9cd8)） | 機械に動画を «見せて» 判断させる | 生成画を Workers AI の視覚モデル（`llama-3.2-11b-vision`, 1 枚 ~20 neurons）で検品し、文字・透かし・破綻・低品質なら別シードで 1 回だけ描き直して良い方を残す |
+| [Pixelle-Video](https://github.com/AIDC-AI/Pixelle-Video)（[note](https://note.com/humble_bobcat51/n/n152732824ecf)） | 企画→画→声→BGM→合成の全自動 | 既に同じ形。Edge-TTS を使う点も同じなので、語の時刻を取り出す方へ伸ばした |
+
+取り込まなかったもの: ElevenLabs Scribe（有料）、ComfyUI ベースの重いワークフロー（無料 CI に載らない）、
+React 製モーショングラフィックス（raea / Remotion 系, 依存が大きい）。
+
+**カラオケ字幕**: 実測と字幕の文字が 1 文字でも合わないシーンは、従来のモーラ推定の配分に戻る
+（`Captions timed to measured speech in X/N scenes` と出る）。塗りは «その語を発音している間» だけで、
+句読点の息継ぎでは塗り終えた状態で待つ。
+
+**視覚検品**: 失敗（API が落ちた・返答が読めない）は合格として扱う。検品のせいで動画が止まるのが一番悪い。
+描き直しは予算（`VAIZ_IMAGE_NEURONS`）の範囲でだけ行い、それでも問題が残った画は QA の warn と
+`out/qa.json` の `images` に残る。
+
 ## ローカル実行
 
 ```bash
@@ -381,6 +407,9 @@ error が 1 件でもあれば終了コード 1 を返し、ワークフロー�
 | ラウドネス | -14 LUFS ± 2、True Peak | warn |
 | 字幕 | 1 枚 0.9s 以上 / 2 行以内 / 幅 11 以内 / 豆腐が無い | error（幅・行数・豆腐）, warn（表示時間） |
 | ファイルサイズ | 95MB 以下 | warn |
+| 画の検品 | 描き直しても問題が残った画 | warn |
+
+QA は判定と一緒に `out/contact.png`（シーンごとの中央コマを並べた一覧）を書く。人が 1 枚で全体を見るため。
 
 警告は公開を止めないが `out/qa.json` に残り、publish.mjs が Linear のコメントに載せる。
 
@@ -433,6 +462,8 @@ Linear / OpenRouter / Cloudflare にも ffmpeg / edge-tts にも触らない。
 | `lib/ffgraph.mjs` | タイムライン計算 (0.3s の無音余白 / 0.35s の xfade)、xfade の offset が clipStart と一致すること、縦画と正方画でフィルタが分岐すること、ASS の時刻書式と `{}` `\` の無害化、字幕の安全域、Ken Burns のズーム式 |
 | `lib/audio.mjs` | 遅延量と `normalize=0`、loudnorm の測定値パース（無音の `-inf` を渡さない）、BGM のダッキングと音量差 |
 | `lib/qa.mjs` | «通すべきものを通し、止めるべきものを止める» 両方向 |
+| `lib/text.mjs`（実測） | edge-tts の語の時刻と字幕の照合（NFKC・記号無視、1 文字でも違えば推定に戻る）、カードの単調な切り替え、息継ぎで塗りが止まること、`\kf` の端数が積もらないこと |
+| `lib/vision-check.mjs` | 視覚モデルの返答の読み取り（読めなければ合格）、描き直しの判断と «良い方» の選び方、シードとプロンプトのずらし方 |
 | `lib/score.mjs` | 全スタイルに音の性格があること、和音の積み方、ピークが揃いクリップしないこと、フェード、決定論性、繋ぎ目ごとに «シュッ» があり間は静かなこと、WAV ヘッダ |
 | `lib/i2v.mjs` / `gradio-client.mjs` | 無料枠の使い順、尺合わせ（遅くする・止める）、各 Space の引数の並び、SSE の読み方、失敗の分類（quota / transient / broken / scene）。Gradio は偽の Space をローカルに立てて通しで叩く（外には出ない） |
 | `plan.mjs` | `PlanSchema` の境界 (シーン 6〜8、総尺 35〜80s、1 シーン 3〜15s)、JSON 抽出、モデル死活判定、無料モデルの選別（音楽モデルを落とすこと）と並び順 |

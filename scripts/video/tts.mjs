@@ -51,11 +51,12 @@ function ensureDeps() {
 // ═══════════════════════════════════════════════════════════════
 // 1 クリップの TTS を実行 → 秒数を返す
 // ═══════════════════════════════════════════════════════════════
-function synthesizeOne(index, text, outPath) {
+function synthesizeOne(index, text, outPath, wordsPath) {
   console.log(`  [${index}] ${text.substring(0, 40)}...`);
 
   // execFileSync なのでシェルを経由しない = 日本語やクォートのエスケープ不要
-  const stdout = execFileSync(PYTHON, [TTS_HELPER, '--text', text, '--output', outPath], {
+  // --words: 語ごとの実際の発話時刻（字幕を喋りにぴったり合わせるため）
+  const stdout = execFileSync(PYTHON, [TTS_HELPER, '--text', text, '--output', outPath, '--words', wordsPath], {
     encoding: 'utf-8',
     timeout: 180_000,
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -88,8 +89,15 @@ async function main() {
   const timing = [];
   for (let i = 0; i < plan.scenes.length; i++) {
     const file = `${i}.wav`;
-    const duration = synthesizeOne(i, plan.scenes[i].narration, path.join(AUDIO_DIR, file));
-    timing.push({ index: i, file, duration });
+    const words = `${i}.words.json`;
+    const duration = synthesizeOne(
+      i,
+      plan.scenes[i].narration,
+      path.join(AUDIO_DIR, file),
+      path.join(AUDIO_DIR, words),
+    );
+    // words は任意のフィールド。無い・空でも render は従来の推定配分で字幕を出す
+    timing.push({ index: i, file, duration, words });
   }
 
   await fs.writeFile(
