@@ -1,8 +1,5 @@
 name: Renew private video link
 on:
-  push:
-    branches: [main]
-    paths: [".github/workflows/renew-video-link.yml"]
   workflow_dispatch:
     inputs:
       filename:
@@ -20,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      VIDEO_FILE: ${{ inputs.filename || 'GEN-129-2026-12-18.mp4' }}
+      VIDEO_FILE: ${{ inputs.filename }}
     steps:
       - uses: actions/checkout@v4
         with:
