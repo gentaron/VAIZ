@@ -51,7 +51,7 @@ jobs:
       # 無視ファイルも消すので対象に入る。既定値に頼っているだけに見えて、
       # ここは落とせない。
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # ── Bun セットアップ ─────────────────────────────────
       - name: Setup Bun
