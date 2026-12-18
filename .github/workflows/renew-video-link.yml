@@ -1,5 +1,8 @@
 name: Renew private video link
 on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/renew-video-link.yml"]
   workflow_dispatch:
     inputs:
       filename:
@@ -8,6 +11,7 @@ on:
         type: string
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: video-loop
   cancel-in-progress: false
@@ -17,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      VIDEO_FILE: ${{ inputs.filename }}
+      VIDEO_FILE: ${{ inputs.filename || 'GEN-129-2026-12-18.mp4' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,16 +33,16 @@ jobs:
       - run: |
           python -m pip install boto3==1.40.60
           bun install --ignore-scripts
-      - name: Retrieve original from draft without publishing it
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: video-out-141
+          path: out
+          github-token: ${{ github.token }}
+          run-id: 50262077063
+      - name: Check source issue and media
         run: |
-          set -euo pipefail
-          [[ "$VIDEO_FILE" =~ ^GEN-[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}\.mp4$ ]]
-          mkdir -p out
-          asset=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -ser --arg name "$VIDEO_FILE" '[.[][] | select(.draft) | .assets[] | select(.name==$name and .state=="uploaded")] | if length==1 then .[0].id else error("Missing or ambiguous asset") end')
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > out/final.mp4
+          test "$VIDEO_FILE" = GEN-129-2026-12-18.mp4
+          jq -e '._issue.identifier == "GEN-129"' out/plan.json > /dev/null
           ffprobe -v error out/final.mp4
       - name: Verify private link and comment on matching issue
         env:
