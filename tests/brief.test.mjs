@@ -23,6 +23,12 @@ describe('creative brief input', () => {
     expect(formatCreativeBrief(out)).toContain('対象視聴者: 一般視聴者');
   });
 
+  test('keeps the BGM note from the brief', () => {
+    const out = parseCreativeBrief({ ...sample, brief: { ...sample.brief, bgm: '静かな電子音' } });
+    expect(out.bgm).toBe('静かな電子音');
+    expect(formatCreativeBrief(out)).toContain('BGMの指定: 静かな電子音');
+  });
+
   test('requires human editorial choices before calling a model', () => {
     expect(() => parseCreativeBrief({ ...sample, brief: { ...sample.brief, goal: '' } })).toThrow(/goal/);
   });

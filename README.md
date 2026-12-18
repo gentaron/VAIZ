@@ -38,6 +38,7 @@ ffmpeg も API も触らないので、テストが実物を必要としない�
 | `cf-image.mjs` | 画像モデルの階梯とニューロン見積り |
 | `ffgraph.mjs` | 映像のフィルタグラフと ASS 字幕 |
 | `audio.mjs` | ナレーションの整音・ラウドネス正規化・BGM のダッキング |
+| `mood-loop.mjs` | 短い雰囲気指定から数秒のループ WAV を `assets/audio/` に出す（モデルはローカル配置、既定はスタブ） |
 | `qa.mjs` | 品質ゲートの判定基準 |
 
 Issue の供給元は 2 つあり、VAIZ から見ると区別がない。
@@ -271,6 +272,7 @@ bun run video:tts       # → out/audio/ + out/timing.json
 bun run video:render    # → out/final.mp4, out/voice.wav, out/subtitles.ass
 bun run video:qa        # → out/qa.json (不合格なら終了コード 1)
 bun run video:publish   # → GitHub Release (draft)
+bun scripts/video/mood-loop.mjs "静かな雨の夜"  # → assets/audio/mood-loop.wav（TFLite はローカル配置、無ければスタブ）
 ```
 各スクリプトは単体で実行可能。前段の `out/` ファイルが必要。ffmpeg / ffprobe と日本語フォント (`fonts-noto-cjk`) が要る。
 
