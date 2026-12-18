@@ -176,11 +176,18 @@ jobs:
         run: bun run video:qa
 
       # ── Publish ───────────────────────────────────────────
-      - name: Publish to GitHub Release
+      - name: Install R2 client
+        if: steps.plan.outputs.found == 'true'
+        continue-on-error: true
+        run: python -m pip install boto3==1.40.60
+      - name: Publish to GitHub Release and private R2
         if: steps.plan.outputs.found == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: bun run video:publish
 
       # ── Artifact (plan 自体が落ちても out/ を保存) ─────────
