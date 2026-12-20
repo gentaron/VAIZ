@@ -12,6 +12,13 @@ on:
     # (Actions の schedule は数十分遅れることがある。それでも 21:00 UTC まで
     #  8 時間の余裕がある、という置き方。)
     - cron: '0 13 * * *'
+    # 取りこぼしの拾い直し。13:00 の回がプラン生成で落ちると Issue は Todo に
+    # 戻されるので（plan.mjs の releaseIssue）、ここで同じ Issue をもう一度拾う。
+    # 拾う Issue が無ければ plan は found=false で数秒で抜けるだけ（セルフホスト
+    # なので分数の課金も無い）。2026-12-19 は 1 回の 429 全滅でその日の動画が消えた。
+    # どちらも linear-write.yml の 21:00 UTC より前に置く。
+    - cron: '0 16 * * *'
+    - cron: '30 19 * * *'
   workflow_dispatch: {} # 手動実行
   # Genesis Vault が記事から動画ブリーフを Linear に積んだ直後に叩いてくる。
   # 上流にトークンが無ければ飛んでこないだけで、cron が同じ Issue を拾う。
@@ -42,7 +49,9 @@ jobs:
     # ubuntu-latest を入れる（Settings → Secrets and variables → Actions →
     # Variables）。
     runs-on: ${{ vars.VAIZ_RUNNER || 'self-hosted' }}
-    timeout-minutes: 30
+    # プラン生成は無料枠の 429 待ちで最長 15 分ほど伸びる（plan.mjs の
+    # PLAN_ROUND_WAITS_MS）。残りの画像・TTS・レンダリングが収まる長さにする。
+    timeout-minutes: 50
     steps:
       # ── Checkout ─────────────────────────────────────────
       # clean: true（既定）が `git clean -ffdx` を走らせる。セルフホストでは
@@ -125,6 +134,10 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+          # OpenRouter が待ち直しても全滅した日の最後の手段。企画テキスト 1 本は
+          # 画像に比べて neurons をほとんど食わないので、既定で有効にする。
+          # 止めたいときはリポジトリ変数 VAIZ_ALLOW_CF_FALLBACK に 0 を入れる。
+          VAIZ_ALLOW_CF_FALLBACK: ${{ vars.VAIZ_ALLOW_CF_FALLBACK || '1' }}
         run: bun run video:plan
 
       # ── Images ────────────────────────────────────────────
