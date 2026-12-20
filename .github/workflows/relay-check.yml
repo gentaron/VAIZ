@@ -1,0 +1,48 @@
+name: RELAY inference check
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        type: choice
+        options: [openrouter, groq, auto]
+        default: openrouter
+      execute:
+        type: boolean
+        description: Send one fixed inference request after safety check
+        default: false
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.actor == 'gentaron'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify RELAY and optionally run one inference
+        env:
+          RELAY_TOKEN: ${{ secrets.RELAY_INFERENCE_TOKEN }}
+          PROVIDER: ${{ inputs.provider }}
+          EXECUTE: ${{ inputs.execute }}
+        run: |
+          node <<'JS'
+          const {RELAY_TOKEN, PROVIDER, EXECUTE} = process.env
+          async function request(body) {
+            if (!RELAY_TOKEN || RELAY_TOKEN.length < 32) throw Error('Missing RELAY token')
+            const response = await fetch('https://relay-compute-gtn.vercel.app/api/inference', {
+              method: body ? 'POST' : 'GET', redirect: 'error',
+              headers: {Authorization: 'Bearer ' + RELAY_TOKEN, 'Content-Type': 'application/json'},
+              body: JSON.stringify(body), signal: AbortSignal.timeout(35000)
+            })
+            if (!response.ok) throw Error('RELAY stopped HTTP ' + response.status)
+            return response.json()
+          }
+          async function check() {
+            const status = await request()
+            if (status.halted !== false || !(PROVIDER === 'auto' ? status.enabled.openrouter || status.enabled.groq : status.enabled[PROVIDER])) throw Error('RELAY unavailable')
+            console.log('RELAY authenticated, safety lock clear')
+            if (EXECUTE !== 'true') return
+            const result = await request({provider: PROVIDER, mode: 'chat', prompt: 'Reply only with RELAY_OK'})
+            if (result.text?.trim() !== 'RELAY_OK' || result.steps !== 1) throw Error('Unexpected inference response')
+            console.log('Inference verified', result.provider, result.usage_tokens)
+          }
+          check().catch(e => { console.error(e.message); process.exitCode = 1 })
+          JS
