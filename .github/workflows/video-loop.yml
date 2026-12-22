@@ -62,8 +62,21 @@ jobs:
       - name: Install dependencies
         run: bun install
 
+      # ── Plan ──────────────────────────────────────────────
+      - name: Generate video plan
+        id: plan
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # OpenRouter の無料枠が全滅したときのフォールバック用
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+        run: bun run video:plan
+
       # ── Python (edge-tts 用) ──────────────────────────────
       - name: Setup Python
+        if: steps.plan.outputs.found == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -72,12 +85,14 @@ jobs:
       # Kokoro は日本語非対応で使っていないので、キャッシュ対象は
       # pip の wheel だけ。ダウンロードするステップの手前に置くこと。
       - name: Restore pip cache
+        if: steps.plan.outputs.found == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
           key: pip-edge-tts-${{ runner.os }}-v1
 
       - name: Install TTS dependencies
+        if: steps.plan.outputs.found == 'true'
         run: pip install edge-tts
 
       # ── ffmpeg + 日本語フォント ───────────────────────────
@@ -88,10 +103,11 @@ jobs:
       # 何もしない。sudo が無い構成（runner ユーザーに権限が無い、
       # コンテナ内で既に root）もあるので、必要なときだけ使う。
       - name: Install ffmpeg and Japanese font
+        if: steps.plan.outputs.found == 'true'
         run: |
           set -euo pipefail
 
-          have_font() { fc-list 2>/dev/null | grep -qi "Noto Sans CJK JP"; }
+          have_font() { fc-list 2>/dev/null | grep -i "Noto Sans CJK JP" >/dev/null; }
 
           if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null && have_font; then
             echo "ffmpeg と日本語フォントは既に入っている。インストールを飛ばす。"
@@ -114,18 +130,6 @@ jobs:
           command -v ffmpeg
           command -v ffprobe
           fc-list | grep -i "Noto Sans CJK JP"
-
-      # ── Plan ──────────────────────────────────────────────
-      - name: Generate video plan
-        id: plan
-        env:
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # OpenRouter の無料枠が全滅したときのフォールバック用
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
-        run: bun run video:plan
 
       # ── Images ────────────────────────────────────────────
       - name: Generate images
