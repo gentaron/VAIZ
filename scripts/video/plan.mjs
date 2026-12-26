@@ -38,6 +38,16 @@ const LABEL_NAME = process.env.LINEAR_LABEL || 'agent-ready';
 const MAX_ATTEMPTS = 2; // 同一モデルでの再試行回数
 const MAX_TOTAL_CALLS = 12; // 全モデル合計の上限（無限に叩かないための保険）
 const MAX_DISCOVERED = 6; // 動的に拾う無料モデルの数
+/**
+ * 候補を一巡して全滅したら、待ってからもう一巡する。
+ *
+ * 2026-12-19 の実行では 429（"temporarily rate-limited upstream"）・空応答・
+ * タイムアウトが 2 分足らずで候補を食い尽くし、その日の動画が丸ごと消えた。
+ * 無料枠の 429 は数分で解けることが多いので、即失敗にせず間を置いて巡り直す。
+ * 待ち時間は巡回の «前» に入る（1 巡目は待たない）。合計の待ちは 6 分で、
+ * ジョブの timeout-minutes に収まるように置いている。
+ */
+const PLAN_ROUND_WAITS_MS = [0, 90_000, 270_000];
 
 // 救済対象にする state。Todo より先へ動かされてしまった Issue を拾う。
 // Backlog は入れない — あそこは「今はやらない」と人間が置いた場所で、
@@ -835,43 +845,55 @@ async function generatePlan(brief) {
 
   let feedback = null;
   let lastError;
-  let calls = 0;
 
-  for (const { id: model, rank } of candidates) {
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      if (calls >= MAX_TOTAL_CALLS) {
-        console.warn(`Reached the ${MAX_TOTAL_CALLS}-call budget; giving up on OpenRouter.`);
-        break;
-      }
-      calls++;
+  for (const [round, waitMs] of PLAN_ROUND_WAITS_MS.entries()) {
+    if (waitMs > 0) {
+      console.warn(
+        `\n${round} 巡目まで候補が全滅。` +
+          `${waitMs / 1000}s 待ってから巡り直します（無料枠の 429 は数分で解けることが多い）。`,
+      );
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    let calls = 0;
 
-      try {
-        console.log(`[${calls}] ${model} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-        const plan = PlanSchema.parse(await callOpenRouter(model, brief, feedback, rank));
-        console.log(`Plan validated (model: ${model}).`);
-        return plan;
-      } catch (err) {
-        lastError = err;
-        feedback = err.message.substring(0, 500);
-        console.error(`  Failed: ${feedback}`);
-
-        if (isModelDead(err.message) || /timed out|timeout/i.test(err.message)) {
-          console.log('  No usable output from this model — trying next candidate.');
+    for (const { id: model, rank } of candidates) {
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (calls >= MAX_TOTAL_CALLS) {
+          console.warn(`Reached the ${MAX_TOTAL_CALLS}-call budget; giving up on OpenRouter.`);
           break;
         }
-        if (attempt < MAX_ATTEMPTS) {
-          await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
+        calls++;
+
+        try {
+          console.log(`[${calls}] ${model} (attempt ${attempt}/${MAX_ATTEMPTS})...`);
+          const plan = PlanSchema.parse(await callOpenRouter(model, brief, feedback, rank));
+          console.log(`Plan validated (model: ${model}).`);
+          return plan;
+        } catch (err) {
+          lastError = err;
+          feedback = err.message.substring(0, 500);
+          console.error(`  Failed: ${feedback}`);
+
+          if (isModelDead(err.message) || /timed out|timeout/i.test(err.message)) {
+            console.log('  No usable output from this model — trying next candidate.');
+            break;
+          }
+          if (attempt < MAX_ATTEMPTS) {
+            await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
+          }
         }
       }
+      if (calls >= MAX_TOTAL_CALLS) break;
     }
-    if (calls >= MAX_TOTAL_CALLS) break;
   }
 
   // OpenRouter が全滅した場合のみ Cloudflare へ。
   //
-  // opt-in のままにしてある（#32 の方針）。Workers AI のテキスト生成は
+  // スクリプトとしては opt-in のまま（#32 の方針）。Workers AI のテキスト生成は
   // 画像と同じ 1 日 10,000 neurons を食うので、黙って有効にすると
   // 「企画は出たが画が作れない」に化ける可能性がある。
+  // video-loop.yml は既定で VAIZ_ALLOW_CF_FALLBACK=1 を渡す（2026-12-20〜）。
+  // 企画 1 本は画像より桁違いに軽く、「動画が丸ごと出ない日」の方が高くつくため。
   // ただし階梯は直した: 以前は存在しないモデル ID 1 本を指していて、
   // 有効にしても 404 で終わっていた。
   const cfAllowed = process.env.VAIZ_ALLOW_CF_FALLBACK === '1';
