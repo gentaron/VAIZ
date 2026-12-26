@@ -98,6 +98,9 @@ if (CF_TEXT_MODELS.length === 0) {
 const SceneSchema = z.object({
   narration: z.string().min(5, 'narration must be >= 5 chars'),
   image_prompt: z.string().min(10, 'image_prompt must be >= 10 chars'),
+  // motion.mjs が画を動かすときの «何が動くか»。無くても動く（image_prompt から作る）
+  // ので任意にしてある。古い plan.json と、守れなかった小さいモデルを落とさないため。
+  motion_prompt: z.string().max(400).optional(),
   seconds: z.number().min(3).max(15),
 });
 
@@ -482,10 +485,11 @@ export const PLAN_JSON_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['narration', 'image_prompt', 'seconds'],
+        required: ['narration', 'image_prompt', 'motion_prompt', 'seconds'],
         properties: {
           narration: { type: 'string' },
           image_prompt: { type: 'string' },
+          motion_prompt: { type: 'string' },
           seconds: { type: 'number' },
         },
       },
@@ -517,6 +521,10 @@ Hard requirements:
   (a mora is one kana beat; most kanji read as 2). That is roughly 25-35 Japanese
   characters. Write 1-2 short sentences, never one long one.
 - "image_prompt": English, concrete, one single subject, no text or letters in the image
+- "motion_prompt": English, under 25 words: what visibly moves in that exact image over
+  5 seconds (e.g. "steam rises from the cup, her eyes slowly lift to the window").
+  Small, physically plausible motion of the subject and environment. No camera words,
+  no new objects, no scene changes.
 - "seconds": 3-15, your estimate for that scene's narration
 - "hook": one Japanese line that makes someone stop scrolling, under 20 characters
 - "hashtags": 3-10, Japanese or English, no '#' prefix
@@ -538,7 +546,7 @@ ${brief}
 ---
 
 Output JSON exactly matching this structure (no other text):
-{"title":"...","hook":"...","scenes":[{"narration":"...","image_prompt":"...","seconds":N}],"hashtags":["..."]}`;
+{"title":"...","hook":"...","scenes":[{"narration":"...","image_prompt":"...","motion_prompt":"...","seconds":N}],"hashtags":["..."]}`;
 
   if (!feedback) return base;
   return `${base}

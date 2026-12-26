@@ -14,6 +14,7 @@ import {
   parseBlackdetect,
   parseVolumedetect,
   SILENCE_DB,
+  summarizeMotion,
 } from '../scripts/video/lib/qa.mjs';
 
 // 品質ゲートは «壊れた出力を公開前に止める» ための段。
@@ -254,5 +255,33 @@ describe('formatReport', () => {
 
   test('問題なしのときは «満たしている» と言う', () => {
     expect(formatReport([]).text).toContain('✓');
+  });
+});
+
+describe('summarizeMotion', () => {
+  const clip = (i) => ({ index: i, file: `clips/${i}.mp4`, provider: 'wan22' });
+  const kb = (i, reason = 'quota') => ({ index: i, fallback: 'kenburns', reason });
+
+  test('manifest が無ければ何も言わない（動画化を入れる前の実行と同じ）', () => {
+    expect(summarizeMotion(null, 7)).toEqual({ animated: 0, total: 7, providers: [], findings: [] });
+  });
+  test('全シーン動けば何も言わない', () => {
+    const r = summarizeMotion({ providers: ['wan22'], scenes: [0, 1, 2].map(clip) }, 3);
+    expect(r.animated).toBe(3);
+    expect(r.providers).toEqual(['wan22']);
+    expect(r.findings).toEqual([]);
+  });
+  test('一部だけなら warn（公開は止めない）', () => {
+    const r = summarizeMotion({ providers: ['wan22'], scenes: [clip(0), kb(1), kb(2)] }, 3);
+    expect(r.findings.map((f) => f.level)).toEqual(['warn']);
+    expect(r.findings[0].detail).toContain('1/3');
+  });
+  test('0 本なら理由付きで warn', () => {
+    const r = summarizeMotion({ providers: ['wan22'], scenes: [kb(0, 'exceeded your GPU quota'), kb(1)] }, 2);
+    expect(r.findings[0].level).toBe('warn');
+    expect(r.findings[0].detail).toContain('exceeded your GPU quota');
+  });
+  test('意図して止めた（providers 空）なら何も言わない', () => {
+    expect(summarizeMotion({ providers: [], scenes: [kb(0, 'disabled')] }, 1).findings).toEqual([]);
   });
 });

@@ -381,7 +381,19 @@ describe('PLAN_JSON_SCHEMA', () => {
     expect(PLAN_JSON_SCHEMA.additionalProperties).toBe(false);
     const scene = PLAN_JSON_SCHEMA.properties.scenes.items;
     expect(scene.additionalProperties).toBe(false);
-    expect(scene.required).toEqual(['narration', 'image_prompt', 'seconds']);
+    // strict では全プロパティを required に並べる必要がある（motion_prompt も）
+    expect(scene.required).toEqual(['narration', 'image_prompt', 'motion_prompt', 'seconds']);
+    expect(Object.keys(scene.properties).sort()).toEqual([...scene.required].sort());
+  });
+
+  test('motion_prompt は Zod では任意（古い plan.json と守れなかったモデルを落とさない）', () => {
+    const scene = (extra) => ({ narration: 'これはナレーションです。', image_prompt: 'a quiet room with one chair', seconds: 8, ...extra });
+    const plan = (extra) => ({ title: 't', hook: 'h', scenes: Array.from({ length: 6 }, () => scene(extra)), hashtags: ['a', 'b', 'c'] });
+    expect(() => PlanSchema.parse(plan({}))).not.toThrow();
+    expect(PlanSchema.parse(plan({ motion_prompt: 'dust drifts in the light' })).scenes[0].motion_prompt).toBe(
+      'dust drifts in the light',
+    );
+    expect(() => PlanSchema.parse(plan({ motion_prompt: 'x'.repeat(401) }))).toThrow();
   });
 
   test('この形の JSON が Zod 検証を通る', () => {

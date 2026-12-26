@@ -121,6 +121,66 @@ export const IMAGE_MODELS = [
 ];
 
 /**
+ * FLUX.2 klein 9B の課金（最初の 1MP が 1363.64、以降 1MP ごとに 181.82 ニューロン）。
+ * @param {number} width
+ * @param {number} height
+ */
+export function klein9bNeurons(width, height) {
+  const mp = (width * height) / (1024 * 1024);
+  return Math.ceil(1363.64 + 181.82 * Math.max(0, mp - 1));
+}
+
+/**
+ * «主役の 1 枚» 用のモデル。フック（シーン 0）は視聴維持を決める画なので、
+ * そこにだけ 4B の約 5 倍の予算を払って 9B を使う。
+ * 解像度は 4B と同じ 1080x1920 にして、縦の全面敷きの判定を揃える。
+ * @type {ImageModel}
+ */
+export const HERO_MODEL = {
+  id: '@cf/black-forest-labs/flux-2-klein-9b',
+  label: 'FLUX.2 klein 9B (hero shot, native 1080x1920)',
+  vertical: true,
+  width: 1080,
+  height: 1920,
+  kind: 'multipart',
+  neurons: klein9bNeurons(1080, 1920),
+  verified: false, // 4B と同じ multipart の形を仮定している。400 なら通常の階梯へ戻る
+  supportsSeed: true,
+  supportsNegative: false,
+  maxPromptChars: 4096,
+  build: ({ prompt, seed }) => ({
+    prompt,
+    width: 1080,
+    height: 1920,
+    seed,
+    output_format: 'jpeg',
+  }),
+};
+
+/**
+ * フックに主役モデルを使うか。
+ *
+ * - 人間がモデルを固定（CF_IMAGE_MODEL）していれば使わない
+ * - VAIZ_HERO_IMAGE=0 なら使わない
+ * - 階梯の先頭が主役と同じ縦の解像度でなければ使わない（画の大きさが混ざる）
+ * - 主役 1 枚 + 残りを階梯の先頭で作って予算に入るときだけ使う
+ *
+ * @param {{ scenes: number, ladder: ImageModel[], budget?: number, pin?: string, enabled?: boolean }} opts
+ */
+export function useHero({
+  scenes,
+  ladder,
+  budget = IMAGE_NEURON_BUDGET,
+  pin = process.env.CF_IMAGE_MODEL || '',
+  enabled = process.env.VAIZ_HERO_IMAGE !== '0',
+}) {
+  if (!enabled || pin || scenes < 1 || ladder.length === 0) return false;
+  const base = ladder[0];
+  if (!base.vertical || base.width !== HERO_MODEL.width || base.height !== HERO_MODEL.height) return false;
+  return HERO_MODEL.neurons + base.neurons * (scenes - 1) <= budget;
+}
+
+/**
  * 使うモデルを選ぶ。
  *
  * - CF_IMAGE_MODEL が指定されていればそれだけを使う（人間の上書き）

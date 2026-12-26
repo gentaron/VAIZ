@@ -42,7 +42,9 @@ jobs:
     # ubuntu-latest を入れる（Settings → Secrets and variables → Actions →
     # Variables）。
     runs-on: ${{ vars.VAIZ_RUNNER || 'self-hosted' }}
-    timeout-minutes: 30
+    # 30 → 60 分。画を動かす段（ZeroGPU の待ち行列 + 生成）が最大 25 分
+    # （VAIZ_MOTION_BUDGET_SEC）を使い、フレーム補間でレンダリングも数分伸びる。
+    timeout-minutes: 60
     steps:
       # ── Checkout ─────────────────────────────────────────
       # clean: true（既定）が `git clean -ffdx` を走らせる。セルフホストでは
@@ -141,6 +143,8 @@ jobs:
           CF_IMAGE_MODEL: ${{ vars.CF_IMAGE_MODEL }}
           # '0' にすると未検証の縦生成モデルを試さず flux-1-schnell に直行する
           VAIZ_TRY_NATIVE_VERTICAL: ${{ vars.VAIZ_TRY_NATIVE_VERTICAL || '1' }}
+          # 生成画を視覚モデルで検品し、落ちた画だけ 1 回描き直す（'0' で止める）
+          VAIZ_IMAGE_CHECK: ${{ vars.VAIZ_IMAGE_CHECK || '1' }}
         run: bun run video:images
 
       # ── TTS ───────────────────────────────────────────────
@@ -152,7 +156,31 @@ jobs:
           # edge-tts は自前で DNS を引くのでプロキシ環境でだけ必要。
           # GitHub Actions は直結なので未設定のまま（空文字は無視される）。
           TTS_PROXY: ${{ vars.TTS_PROXY }}
+          # 'irodori' で Irodori-TTS v5（演技する日本語音声, HF ZeroGPU 無料枠）。
+          # 失敗したら全シーン edge-tts に戻る。既定は edge（語ごとの実測時刻が取れる）
+          VAIZ_TTS_ENGINE: ${{ vars.VAIZ_TTS_ENGINE || 'edge' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: bun run video:tts
+
+      # ── Motion（静止画 → AI 動画クリップ）─────────────────
+      # 無料だけで画を «本当に» 動かす。自前 GPU（VAIZ_I2V_URL）→ Hugging Face
+      # ZeroGPU の Wan 2.2 → LTX-2.5 の順に試し、無料枠が尽きたシーンや
+      # 全部ダメなシーンは render が Ken Burns に戻す。この段は落ちない
+      # （落ちるのは plan / timing / 画像が無いときだけ）。
+      - name: Animate scenes (image-to-video)
+        if: steps.plan.outputs.found == 'true'
+        env:
+          # Hugging Face の無料アカウントの Read トークン。無いと匿名枠（ごく小さい）
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          # 'off' で全シーン Ken Burns（以前と同じ動画）
+          VAIZ_I2V_PROVIDERS: ${{ vars.VAIZ_I2V_PROVIDERS || 'local,wan22,ltx25' }}
+          # box に GPU があり scripts/video/i2v_server.py を立てたときだけ
+          VAIZ_I2V_URL: ${{ vars.VAIZ_I2V_URL }}
+          VAIZ_I2V_WAN_SPACE: ${{ vars.VAIZ_I2V_WAN_SPACE }}
+          VAIZ_I2V_LTX_SPACE: ${{ vars.VAIZ_I2V_LTX_SPACE }}
+          VAIZ_MOTION_MAX_SCENES: ${{ vars.VAIZ_MOTION_MAX_SCENES }}
+          VAIZ_MOTION_BUDGET_SEC: ${{ vars.VAIZ_MOTION_BUDGET_SEC || '1500' }}
+        run: bun run video:motion
 
       # ── Render ────────────────────────────────────────────
       - name: Render final video
@@ -160,6 +188,17 @@ jobs:
         env:
           # 既定 20。上げるとファイルが小さくなる代わりに画が粗くなる。
           VAIZ_CRF: ${{ vars.VAIZ_CRF || '20' }}
+          # AI クリップを 30fps に上げる方法。mci（動き補償）が最も滑らかで最も重い
+          VAIZ_MOTION_INTERP: ${{ vars.VAIZ_MOTION_INTERP || 'mci' }}
+          # 仕上げ（deband・ビネット・粒子）と x264 の速さ。off / 0..10 / slow 等
+          VAIZ_FINISH: ${{ vars.VAIZ_FINISH || 'on' }}
+          VAIZ_GRAIN: ${{ vars.VAIZ_GRAIN || '4' }}
+          VAIZ_X264_PRESET: ${{ vars.VAIZ_X264_PRESET || 'slow' }}
+          # 合成の劇伴と効果音。既定は入れない（人が一度聞いて良ければ on）
+          VAIZ_SCORE: ${{ vars.VAIZ_SCORE || 'off' }}
+          VAIZ_SFX: ${{ vars.VAIZ_SFX || 'off' }}
+          # 実測の発話時刻で語ごとに塗る字幕。'off' で塗りだけ止める
+          VAIZ_KARAOKE: ${{ vars.VAIZ_KARAOKE || 'on' }}
         run: bun run video:render
 
       # ── 品質ゲート ────────────────────────────────────────

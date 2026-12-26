@@ -27,6 +27,9 @@
  */
 
 /** 配信プラットフォームの再生基準（LUFS）。3 社とも概ねこの付近。 */
+/** ナレーションの各クリップの頭尾フェード（秒） */
+export const CLIP_FADE = 0.03;
+
 export const TARGET_LUFS = -14;
 /** True Peak の上限（dBTP）。AAC 変換後のオーバーシュートに余裕を残す。 */
 export const TARGET_TP = -1.5;
@@ -39,7 +42,7 @@ export const TARGET_LRA = 11;
  * 入力 index は «0 番目の音声が何番目の入力か» を offset で受ける
  * （最終パスでは画像入力が先に並ぶため）。
  *
- * @param {Array<{ audioStart: number }>} scenes
+ * @param {Array<{ audioStart: number, audioEnd?: number }>} scenes
  * @param {number} inputOffset
  * @returns {{ chains: string[], label: string }}
  */
@@ -49,9 +52,16 @@ export function narrationMix(scenes, inputOffset = 0) {
 
   scenes.forEach((s, i) => {
     const delayMs = Math.round(s.audioStart * 1000);
+    // 30ms の頭尾フェード。クリップの端で波形がゼロを跨がずに切れていると、
+    // 繋ぎ目で «プツッ» と鳴る（video-use がカットごとに入れているのと同じ処置）。
+    const dur = Math.max(0, (s.audioEnd ?? s.audioStart) - s.audioStart);
+    const fades =
+      dur > 0.1
+        ? `afade=t=in:st=0:d=${CLIP_FADE},afade=t=out:st=${(dur - CLIP_FADE).toFixed(3)}:d=${CLIP_FADE},`
+        : '';
     chains.push(
       `[${i + inputOffset}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,` +
-        `adelay=${delayMs}:all=1[a${i}]`,
+        `${fades}adelay=${delayMs}:all=1[a${i}]`,
     );
     labels.push(`[a${i}]`);
   });
@@ -147,14 +157,27 @@ export function loudnormFilter(measured) {
  * ナレーションが鳴っている間は BGM が下がり、間では戻る。
  * これをやらないと «音楽の上で喋っている» ではなく «音楽と喋りが喧嘩している» になる。
  *
- * @param {{ voiceInput: number, bgmInput?: number | null, measured: ReturnType<typeof parseLoudnorm>, bgmGainDb?: number }} opts
+ * 効果音（sfxInput）は «沈めない» 別の床として足す。繋ぎ目の «シュッ» は
+ * ナレーションが続いていても聞こえてほしいので、サイドチェインを通さない。
+ *
+ * @param {{ voiceInput: number, bgmInput?: number | null, sfxInput?: number | null, measured: ReturnType<typeof parseLoudnorm>, bgmGainDb?: number, sfxGainDb?: number }} opts
  * @returns {{ chains: string[], label: string }}
  */
-export function finalAudioGraph({ voiceInput, bgmInput = null, measured, bgmGainDb = -22 }) {
+export function finalAudioGraph({
+  voiceInput,
+  bgmInput = null,
+  sfxInput = null,
+  measured,
+  bgmGainDb = -22,
+  sfxGainDb = -16,
+}) {
   const chains = [];
   const norm = loudnormFilter(measured);
+  const tail =
+    `alimiter=limit=0.94:level=disabled,aresample=48000,` +
+    `aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`;
 
-  if (bgmInput === null) {
+  if (bgmInput === null && sfxInput === null) {
     chains.push(
       `[${voiceInput}:a]${norm},alimiter=limit=0.94:level=disabled,` +
         `aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`,
@@ -162,21 +185,33 @@ export function finalAudioGraph({ voiceInput, bgmInput = null, measured, bgmGain
     return { chains, label: '[aout]' };
   }
 
-  // ナレーションは 2 系統に分ける。片方は本線、片方はサイドチェインの鍵。
-  chains.push(`[${voiceInput}:a]${norm},asplit=2[vmain][vkey]`);
+  const beds = ['[vmain]'];
+  if (bgmInput !== null) {
+    // ナレーションは 2 系統に分ける。片方は本線、片方はサイドチェインの鍵。
+    chains.push(`[${voiceInput}:a]${norm},asplit=2[vmain][vkey]`);
+    chains.push(
+      `[${bgmInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+        // 動画より音楽が短ければ繰り返し、長ければ後で切る
+        `aloop=loop=-1:size=2147483647,volume=${bgmGainDb}dB[bgmraw]`,
+    );
+    chains.push(
+      `[bgmraw][vkey]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=350:` +
+        `makeup=1[bgmduck]`,
+    );
+    beds.push('[bgmduck]');
+  } else {
+    chains.push(`[${voiceInput}:a]${norm},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[vmain]`);
+  }
+  if (sfxInput !== null) {
+    chains.push(
+      `[${sfxInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+        `volume=${sfxGainDb}dB[sfx]`,
+    );
+    beds.push('[sfx]');
+  }
   chains.push(
-    `[${bgmInput}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-      // 動画より音楽が短ければ繰り返し、長ければ後で切る
-      `aloop=loop=-1:size=2147483647,volume=${bgmGainDb}dB[bgmraw]`,
-  );
-  chains.push(
-    `[bgmraw][vkey]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=350:` +
-      `makeup=1[bgmduck]`,
-  );
-  chains.push(
-    `[vmain][bgmduck]amix=inputs=2:normalize=0:duration=first:dropout_transition=0,` +
-      `alimiter=limit=0.94:level=disabled,aresample=48000,` +
-      `aformat=sample_fmts=fltp:channel_layouts=stereo[aout]`,
+    `${beds.join('')}amix=inputs=${beds.length}:normalize=0:duration=first:dropout_transition=0,` +
+      tail,
   );
 
   return { chains, label: '[aout]' };
