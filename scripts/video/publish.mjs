@@ -11,6 +11,7 @@
  * 入力: out/plan.json (または out/claim.json), out/final.mp4
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -257,6 +258,17 @@ async function readJsonIfExists(file) {
   }
 }
 
+function privateLink(file, name) {
+  const url = execFileSync('python', [path.join(__dirname, 'r2_video.py'), file, name], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180000,
+  }).trim();
+  const parsed = new URL(url);
+  if (parsed.origin !== 'https://' + process.env.CF_ACCOUNT_ID + '.r2.cloudflarestorage.com' ||
+      !parsed.searchParams.has('X-Amz-Signature')) throw new Error('Unexpected R2 URL');
+  const until = new Date(Date.now() + 604799000).toLocaleString('ja-JP', { timeZone: 'Asia/Kuala_Lumpur' });
+  return '[元画質のMP4をダウンロード](' + url + ')  \n有効期限は ' + until + '（マレーシア時間）です。リンクを知っている人は閲覧できます。';
+}
+
 async function main() {
   console.log('=== VAIZ Publisher ===');
 
@@ -274,6 +286,8 @@ async function main() {
 
   // Fail before any API call or draft Release creation if the render violates the contract.
   inspectFinal(finalPath);
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('node', ['security/release-check.mjs', finalPath], { stdio: 'inherit' });
 
   const issueId = plan._issue?.id;
   const identifier = plan._issue?.identifier || 'unknown';
@@ -291,19 +305,20 @@ async function main() {
   const release = await createRelease(apiBase, token, baseTag, releaseName);
   const asset = await uploadAsset(release, token, finalPath, fileName);
 
-  // 動画本体を Linear にも上げておく。Release は既にあるので、
-  // ここが落ちても警告だけ出して続行する。
-  let linearAssetUrl = null;
+  let download;
   try {
-    linearAssetUrl = await uploadFileToLinear(finalPath, fileName, 'video/mp4');
-    await attachToLinear(
-      issueId,
-      linearAssetUrl,
-      plan.title || fileName,
-      `${plan.scenes.length} scenes · ${date}`,
-    );
-  } catch (err) {
-    console.warn(`Linear upload failed (continuing): ${err.message}`);
+    download = privateLink(finalPath, fileName);
+    console.log('R2 signed download verified');
+  } catch {
+    console.warn('::warning::R2 unavailable. Using backup delivery.');
+    if ((await fs.stat(finalPath)).size <= 9_500_000) {
+      try {
+        const url = await uploadFileToLinear(finalPath, fileName, 'video/mp4');
+        download = '[' + fileName + '](' + url + ')';
+        await attachToLinear(issueId, url, plan.title || fileName, date);
+      } catch { console.warn('Linear attachment unavailable'); }
+    }
+    download ||= 'R2リンクを発行できませんでした。GitHubにログインして下の下書きから取得してください。';
   }
 
   const sizeMb = ((await fs.stat(finalPath)).size / 1024 / 1024).toFixed(1);
@@ -340,32 +355,45 @@ async function main() {
       ? qa.findings.filter((f) => f.level === 'warn').map((f) => `  - ${f.check}: ${f.detail}`)
       : []),
     '',
-    // Linear 上の実体。ここからならアクセス権に関係なく再生できる
-    linearAssetUrl
-      ? `[${fileName}](${linearAssetUrl})`
-      : '_Linear へのアップロードに失敗しました。下の Release から取得してください。_',
+    download,
     '',
-    `Draft Release: ${release.html_url}`,
-    `Download: ${asset.browser_download_url}`,
+    `[予備の原本（GitHubの編集権限が必要）](${release.html_url})`,
     '',
     `ハッシュタグ: ${plan.hashtags?.join(' ') || '—'}`,
     '',
-    '_draft release なので、リンクを開くにはリポジトリへのアクセス権が必要です。_',
+
   ]
     .filter((line) => line !== null)
     .join('\n');
 
-  await reportToLinear(issueId, comment);
+  await reportToLinear(issueId, comment).catch(() => {
+    throw new Error('Linear reporting failed. Check issue before retrying.');
+  });
 
   console.log('\n=== Published ===');
   console.log(`Release: ${release.html_url}`);
   console.log(`Download: ${asset.browser_download_url}`);
-  if (linearAssetUrl) console.log(`Linear asset: ${linearAssetUrl}`);
+
 }
 
 // エントリポイントとして実行されたときだけ公開処理を走らせる。
 // import しただけで GitHub Release を作らないようにするため。
-if (import.meta.main) {
+async function resend() {
+  const name = process.env.VIDEO_FILE || '';
+  const match = /^(GEN-\d+)-\d{4}-\d{2}-\d{2}\.mp4$/.exec(name);
+  if (!match) throw new Error('Invalid asset name');
+  const data = await gql('query($id: String!) { issue(id: $id) { id identifier } }', { id: match[1] });
+  if (data.issue.identifier !== match[1]) throw new Error('Issue mismatch');
+  const body = privateLink(path.join(OUT_DIR, 'final.mp4'), name);
+  const result = await gql('mutation($id: String!, $body: String!) { commentCreate(input: {issueId: $id, body: $body}) { success } }',
+    { id: data.issue.id, body });
+  if (!result.commentCreate.success) throw new Error('Comment failed');
+  console.log('Verified link posted to ' + match[1]);
+}
+
+if (import.meta.main && process.argv[2] === '--resend') {
+  resend().catch(() => { console.error('R2 delivery failed'); process.exit(1); });
+} else if (import.meta.main) {
   main().catch((err) => {
     console.error('Fatal:', err.message || err);
     process.exit(1);

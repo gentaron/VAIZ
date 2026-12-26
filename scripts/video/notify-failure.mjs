@@ -28,6 +28,7 @@ async function main() {
     return;
   }
 
+  if (claim.released) return; // releaseIssue already posted the failure
   const key = process.env.LINEAR_API_KEY;
   if (!key) {
     console.log('LINEAR_API_KEY not set — skipping notification.');
@@ -40,7 +41,7 @@ async function main() {
     process.env.FAILED_STEP ? `失敗したジョブ: ${process.env.FAILED_STEP}` : null,
     `実行ログ: ${process.env.RUN_URL || '(不明)'}`,
     '',
-    'このIssueは In Progress のままにしてあります。',
+    '現在のステータスをLinearで確認してください。',
     '原因を直したら手動で Run workflow するか、Todo に戻してください。',
   ]
     .filter(Boolean)

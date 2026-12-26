@@ -169,6 +169,11 @@ function synthesizeEdge(scenes) {
 async function main() {
   console.log('=== VAIZ TTS Generator ===');
 
+  // VAIZ_TTS_BACKEND: tts_helper.py の中の読み手（edge-tts / voicevox）。
+  // VAIZ_TTS_ENGINE=irodori はその手前で試し、失敗したらこの読み手に戻る。
+  const backend = process.env.VAIZ_TTS_BACKEND || 'edge-tts';
+  if (backend !== 'edge-tts' && backend !== 'voicevox') throw new Error('Unknown TTS backend');
+
   const plan = JSON.parse(await fs.readFile(path.join(OUT_DIR, 'plan.json'), 'utf-8'));
   if (!plan.scenes || plan.scenes.length === 0) {
     throw new Error('plan.json has no scenes');
@@ -181,12 +186,12 @@ async function main() {
     try {
       timing = await synthesizeIrodori(plan.scenes);
     } catch (err) {
-      console.warn(`Irodori failed (${/** @type {Error} */ (err).message}); reading every scene with edge-tts instead.`);
+      console.warn(`Irodori failed (${/** @type {Error} */ (err).message}); reading every scene with ${backend} instead.`);
       timing = null;
     }
   }
   if (!timing) {
-    ensureDeps();
+    if (backend === 'edge-tts') ensureDeps();
     timing = synthesizeEdge(plan.scenes);
   }
 

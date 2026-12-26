@@ -425,6 +425,9 @@ async function releaseIssue(issue, reason) {
         body: `プラン生成に失敗したため ${issue.originStateName} に戻しました。\n\n\`\`\`\n${reason}\n\`\`\``,
       },
     );
+    await fs.writeFile(path.join(OUT_DIR, 'claim.json'), JSON.stringify({
+      id: issue.id, identifier: issue.identifier, title: issue.title, released: true,
+    }));
     console.log(`Released ${issue.identifier} back to ${issue.originStateName}.`);
   } catch (err) {
     console.error(`Failed to release issue: ${err.message}`);
@@ -727,9 +730,8 @@ async function callOpenRouter(model, brief, feedback, rank = 0) {
         { role: 'user', content: buildUserPrompt(brief, feedback) },
       ],
       temperature: 0.7,
-      // 8 シーン分の JSON で 1,200 トークン前後。2,000 で足りるが、
-      // 無料枠は «トークン数» でも絞られるので余らせすぎない。
-      max_tokens: 1600,
+      // Allow room for reasoning and the full scene array.
+      max_tokens: 3200,
       ...(responseFormatFor(rank) ? { response_format: responseFormatFor(rank) } : {}),
     }),
   });
@@ -861,7 +863,7 @@ async function generatePlan(brief) {
         feedback = err.message.substring(0, 500);
         console.error(`  Failed: ${feedback}`);
 
-        if (isModelDead(err.message)) {
+        if (isModelDead(err.message) || /timed out|timeout/i.test(err.message)) {
           console.log('  No usable output from this model — trying next candidate.');
           break;
         }
@@ -962,7 +964,19 @@ async function main() {
     // ナレッジベースから裏取りを足す（数理物理ラボ・QAIZ の結果も入っている）。取れなければ素のまま
     const grounded = await groundBrief(issue.description || issue.title);
     if (grounded.facts.length) console.log(`Grounded with ${grounded.facts.length} KB facts`);
-    plan = await generatePlan(grounded.brief);
+    try {
+      plan = await generatePlan(grounded.brief);
+    } catch (error) {
+      const source = issue.description?.match(/<!-- gv:source=([a-z0-9-]{1,100}) -->/)?.[1];
+      if (!source || !error.message.startsWith('All models/attempts failed')) throw error;
+      const file = path.join(__dirname, 'fallback', source + '.json');
+      const raw = await fs.readFile(file, 'utf8').catch((e) => {
+        if (e.code === 'ENOENT') throw error;
+        throw e;
+      });
+      plan = PlanSchema.parse(JSON.parse(raw));
+      console.warn('Using repository fallback for', source);
+    }
     if (grounded.facts.length) plan = { ...plan, _sources: grounded.facts.map((f) => f.url) };
   } catch (err) {
     console.error(err.message);

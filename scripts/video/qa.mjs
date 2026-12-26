@@ -46,6 +46,7 @@ function ffStderr(args) {
     encoding: 'utf-8',
     timeout: 300_000,
   });
+  if (r.error || r.status !== 0) throw new Error(`ffmpeg measurement failed: ${r.error?.message || r.status}`);
   return (r.stderr || '').toString();
 }
 
@@ -123,7 +124,7 @@ async function main() {
     const planned = buildTimeline(JSON.parse(timingRaw)).total;
     findings.push(...checkDuration(duration, planned));
   } else {
-    findings.push({ level: 'warn', check: 'duration', detail: 'timing.json が無く照合できない' });
+    findings.push({ level: 'error', check: 'duration', detail: 'timing.json が無く照合できない' });
   }
 
   // 黒画面と音量は 1 回の走査でまとめて測る
@@ -146,7 +147,7 @@ async function main() {
 
   const ass = await readIfExists(path.join(OUT_DIR, 'subtitles.ass'));
   if (ass) findings.push(...checkCaptions(ass));
-  else findings.push({ level: 'warn', check: 'captions', detail: 'subtitles.ass が無い' });
+  else findings.push({ level: 'error', check: 'captions', detail: 'subtitles.ass が無い' });
 
   // 画が本当に動いたか（公開は止めない。lib/qa.mjs の summarizeMotion）
   const clipManifest = await readIfExists(path.join(OUT_DIR, 'clips', 'manifest.json'));

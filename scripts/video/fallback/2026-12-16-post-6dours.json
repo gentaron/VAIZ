@@ -1,0 +1,46 @@
+{
+  "title": "初めての街で、私がまず市場へ行く理由",
+  "hook": "この街の朝は、何時から？",
+  "hashtags": [
+    "旅",
+    "朝市",
+    "街歩き"
+  ],
+  "scenes": [
+    {
+      "narration": "初めての街で、私が真っ先に向かうのは、朝の市場です。",
+      "seconds": 8,
+      "image_prompt": "Soft dawn reflected in a puddle, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "名所の開く時間なら、旅の前に調べておけるんですよね。",
+      "seconds": 8,
+      "image_prompt": "Sunlight across a closed wooden shutter, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "でも、この街の朝が何時に始まるかは、歩いて確かめたいんです。",
+      "seconds": 8,
+      "image_prompt": "A worn shoe stepping onto damp cobblestones, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "路地にまだ私の影が長く伸びる頃、台車の音が近づいてきます。",
+      "seconds": 8,
+      "image_prompt": "Long shadow of a handcart across a narrow alley, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "市場に着くと、もう空になった木箱が、いくつも重なっています。",
+      "seconds": 8,
+      "image_prompt": "A stack of empty wooden produce crates, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "私には早起きでも、ここではもう、ひと仕事終えた時間なんですね。",
+      "seconds": 8,
+      "image_prompt": "Water droplets on a freshly rinsed market stall, cinematic vertical photograph, no text or signs"
+    },
+    {
+      "narration": "あなたの次の旅では、どんな朝に出会えるでしょうか。",
+      "seconds": 8,
+      "image_prompt": "A winding lane in golden light, cinematic vertical photograph, no text or signs"
+    }
+  ]
+}
